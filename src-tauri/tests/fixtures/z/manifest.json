@@ -1,0 +1,22 @@
+{
+  "small": {
+    "size": 20,
+    "sha256": "6e459fed18ddb06d57c8e9f0d000c302c7e01389926db6e89884bfbe91a2a5df"
+  },
+  "rep": {
+    "size": 540,
+    "sha256": "0a87d65bf04529cb9c3b8609cd5b9d48d66ba9ec2e2060d07db718624776c973"
+  },
+  "binary": {
+    "size": 65536,
+    "sha256": "994cea1859732124b3ed147aa65f7d7416e8b60397812f75b141569dd6d3bf1d"
+  },
+  "large": {
+    "size": 1062255,
+    "sha256": "f66758cc3a8d105acfe25f5bb3d3dc6d107efcfaef98eec905c63b16698ae09c"
+  },
+  "large12": {
+    "size": 1062255,
+    "sha256": "f66758cc3a8d105acfe25f5bb3d3dc6d107efcfaef98eec905c63b16698ae09c"
+  }
+}

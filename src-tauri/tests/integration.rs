@@ -1,0 +1,613 @@
+//! End-to-end integration tests for Pakpak's pure-Rust engines (zero external tools invoked).
+
+use pakpak_lib::engine::{
+    compress_files, extract_archive_session, open_archive_session, test_archive_session,
+    SessionStore,
+};
+use pakpak_lib::types::{AppSettings, CompressRequest, ExtractRequest};
+use pakpak_lib::util::ProgressReporter;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn fixture(rel: &str) -> String {
+    format!("{}/tests/fixtures/{}", env!("CARGO_MANIFEST_DIR"), rel)
+}
+
+fn test_reporter(id: &str, phase: &str) -> Arc<ProgressReporter> {
+    Arc::new(ProgressReporter::for_test(
+        id,
+        phase,
+        0,
+        Arc::new(AtomicBool::new(false)),
+    ))
+}
+
+fn default_settings() -> AppSettings {
+    AppSettings {
+        folder_mode: "direct".into(),
+        overwrite_mode: "overwrite".into(),
+        ..AppSettings::default()
+    }
+}
+
+fn make_compress_req(sources: Vec<String>, dest: &Path, format: &str) -> CompressRequest {
+    CompressRequest {
+        sources,
+        dest_path: dest.to_string_lossy().to_string(),
+        format: format.to_string(),
+        password: String::new(),
+        level: 5,
+        encrypt_headers: false,
+        solid: true,
+        volume_size_mb: 0,
+        task_id: format!("cmp-{}", format.replace('.', "_")),
+    }
+}
+
+fn make_extract_req(session_id: &str, dest: &Path) -> ExtractRequest {
+    ExtractRequest {
+        session_id: session_id.to_string(),
+        dest_dir: dest.to_string_lossy().to_string(),
+        selected_paths: Vec::new(),
+        inner_prefix: String::new(),
+        folder_mode: Some("direct".into()),
+        overwrite_mode: Some("overwrite".into()),
+        password: None,
+        task_id: format!("extract-{}", session_id),
+        open_after: false,
+    }
+}
+
+fn write_sample_tree(dir: &Path) -> (Vec<u8>, Vec<u8>) {
+    fs::create_dir_all(dir.join("docs/sub")).unwrap();
+    let text1 = ("Pakpak 中文测试文件 alpha beta gamma\n".repeat(500)).into_bytes();
+    let text2: Vec<u8> = (0..120_000u32).map(|i| ((i * 13 + (i >> 3)) % 251) as u8).collect();
+    fs::write(dir.join("docs/hello.txt"), &text1).unwrap();
+    fs::write(dir.join("docs/sub/data.bin"), &text2).unwrap();
+    fs::write(dir.join("readme.md"), b"# Pakpak Test\nHello world!\n").unwrap();
+    (text1, text2)
+}
+
+fn compress_ok(req: &CompressRequest) {
+    let res = compress_files(req, test_reporter(&req.task_id, "compress")).unwrap();
+    assert!(!res.output_files.is_empty());
+}
+
+#[test]
+fn zip_aes_roundtrip_and_password_flow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let (t1, t2) = write_sample_tree(&src);
+    let zip_path = tmp.path().join("secure.zip");
+
+    let mut req = make_compress_req(vec![src.to_string_lossy().to_string()], &zip_path, "zip");
+    req.password = "Pakpak密码123".into();
+    compress_ok(&req);
+
+    let settings = default_settings();
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &zip_path.to_string_lossy(), None, "auto").unwrap();
+    assert!(view.info.encrypted);
+    assert!(view.entries.iter().any(|e| e.path.ends_with("hello.txt")));
+
+    let out_no_pwd = tmp.path().join("out_no_pwd");
+    let r_no = extract_archive_session(
+        &store,
+        &make_extract_req(&view.session_id, &out_no_pwd),
+        &settings,
+        test_reporter("e0", "extract"),
+    );
+    assert!(r_no.is_err());
+
+    assert!(open_archive_session(&store, &zip_path.to_string_lossy(), Some("wrong"), "auto").is_err());
+
+    let view2 = open_archive_session(&store, &zip_path.to_string_lossy(), Some("Pakpak密码123"), "auto").unwrap();
+    let tested = test_archive_session(&store, &view2.session_id, None, &settings, test_reporter("zt", "test")).unwrap();
+    assert!(tested >= 3);
+
+    let out_ok = tmp.path().join("out_ok");
+    extract_archive_session(&store, &make_extract_req(&view2.session_id, &out_ok), &settings, test_reporter("e1", "extract")).unwrap();
+    assert_eq!(fs::read(find_file_named(&out_ok, "hello.txt").unwrap()).unwrap(), t1);
+    assert_eq!(fs::read(find_file_named(&out_ok, "data.bin").unwrap()).unwrap(), t2);
+}
+
+#[test]
+fn sevenz_roundtrip_and_official_fixture_and_multivolume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src7");
+    let (t1, t2) = write_sample_tree(&src);
+    let s7 = tmp.path().join("own.7z");
+
+    let mut req = make_compress_req(vec![src.to_string_lossy().to_string()], &s7, "7z");
+    req.password = "7zpass".into();
+    req.encrypt_headers = true;
+    compress_ok(&req);
+
+    let settings = default_settings();
+    let store = SessionStore::new();
+    assert!(open_archive_session(&store, &s7.to_string_lossy(), None, "auto").is_err(), "encrypted header must require password");
+    let view = open_archive_session(&store, &s7.to_string_lossy(), Some("7zpass"), "auto").unwrap();
+    let out7 = tmp.path().join("out7");
+    extract_archive_session(&store, &make_extract_req(&view.session_id, &out7), &settings, test_reporter("e7", "extract")).unwrap();
+    assert_eq!(fs::read(find_file_named(&out7, "hello.txt").unwrap()).unwrap(), t1);
+    assert_eq!(fs::read(find_file_named(&out7, "data.bin").unwrap()).unwrap(), t2);
+
+    // Official 7-Zip 26 fixture (LZMA2 + Chinese name)
+    let off7z = fixture("7z/sample-lzma2.7z");
+    let v_off = open_archive_session(&store, &off7z, None, "auto").unwrap();
+    let out_off = tmp.path().join("out_off");
+    extract_archive_session(&store, &make_extract_req(&v_off.session_id, &out_off), &settings, test_reporter("eo", "extract")).unwrap();
+    let hello_found = find_file_named(&out_off, "hello.txt").expect("hello.txt from official 7z");
+    assert!(fs::read_to_string(hello_found).unwrap().contains("Pakpak 7z fixture"));
+    let cn_found = find_file_named(&out_off, "中文文件.txt").expect("中文文件.txt from official 7z");
+    assert!(fs::read_to_string(cn_found).unwrap().contains("中文测试 ABC 123"));
+
+    // Official 7-Zip encrypted fixture with header encryption
+    let enc7z = fixture("7z/encrypted.7z");
+    assert!(open_archive_session(&store, &enc7z, None, "auto").is_err());
+    let v_enc = open_archive_session(&store, &enc7z, Some("pakpak-test"), "auto").unwrap();
+    let out_enc = tmp.path().join("out_enc");
+    extract_archive_session(&store, &make_extract_req(&v_enc.session_id, &out_enc), &settings, test_reporter("ee", "extract")).unwrap();
+    assert!(find_file_named(&out_enc, "hello.txt").is_some());
+
+    // Multi-volume 7z split into 1MB parts -> ConcatReader reopen & extract
+    let big_dir = tmp.path().join("big_src");
+    fs::create_dir_all(&big_dir).unwrap();
+    let big_data: Vec<u8> = {
+        let mut s: u32 = 0x12345678;
+        let mut v = Vec::with_capacity(2_600_000);
+        while v.len() < 2_600_000 {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        v.truncate(2_600_000);
+        v
+    };
+    fs::write(big_dir.join("blob.bin"), &big_data).unwrap();
+    let mv7z = tmp.path().join("split.7z");
+    let mut mv_req = make_compress_req(vec![big_dir.to_string_lossy().to_string()], &mv7z, "7z");
+    mv_req.volume_size_mb = 1;
+    let mv_res = compress_files(&mv_req, test_reporter("7v", "compress")).unwrap();
+    assert!(mv_res.output_files.len() >= 2, "expected >=2 7z volumes, got {:?}", mv_res.output_files);
+    let first_part = PathBuf::from(format!("{}.001", mv7z.to_string_lossy()));
+    assert!(first_part.exists(), "expected {}.001 split part", mv7z.display());
+
+    let v_mv = open_archive_session(&store, &first_part.to_string_lossy(), None, "auto").unwrap();
+    assert!(v_mv.info.multi_volume, "should recognize multi-volume 7z");
+    let out_mv = tmp.path().join("out_mv");
+    extract_archive_session(&store, &make_extract_req(&v_mv.session_id, &out_mv), &settings, test_reporter("em", "extract")).unwrap();
+    let extracted_blob = find_file_named(&out_mv, "blob.bin").unwrap();
+    assert_eq!(fs::read(extracted_blob).unwrap(), big_data);
+}
+
+#[test]
+fn rar_roundtrip_real_winrar_fixtures_and_multivolume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = default_settings();
+    let store = SessionStore::new();
+
+    // Real WinRAR-produced RAR archives from rars test corpus
+    for name in ["rar5_winrar.rar", "rar3_text.rar", "rar2_normal.rar", "rar13_repeat.rar", "rar5_comment.rar"] {
+        let p = fixture(&format!("rar/{}", name));
+        let v = open_archive_session(&store, &p, None, "auto").unwrap();
+        assert!(!v.entries.is_empty(), "{} should list entries", name);
+        let out = tmp.path().join(format!("out_{}", name));
+        extract_archive_session(&store, &make_extract_req(&v.session_id, &out), &settings, test_reporter("er", "extract")).unwrap();
+    }
+
+    // Encrypted WinRAR fixtures (password = "password" from rars README)
+    for name in ["rar4_encrypted.rar", "rar5_password_aes.rar"] {
+        let p = fixture(&format!("rar/{}", name));
+        let v = open_archive_session(&store, &p, Some("password"), "auto").unwrap();
+        let out = tmp.path().join(format!("out_pw_{}", name));
+        let mut req = make_extract_req(&v.session_id, &out);
+        req.password = Some("password".into());
+        extract_archive_session(&store, &req, &settings, test_reporter("erp", "extract")).unwrap();
+        // Verify extracted non-empty
+        assert!(dir_has_files(&out));
+    }
+
+    // Self-written RAR5 compressed + encrypted via Builder, then reopen/extract
+    let src = tmp.path().join("rsrc");
+    let (t1, t2) = write_sample_tree(&src);
+    let rar_out = tmp.path().join("own.rar");
+    let mut req = make_compress_req(vec![src.to_string_lossy().to_string()], &rar_out, "rar");
+    req.password = "rarpw".into();
+    req.encrypt_headers = true;
+    compress_ok(&req);
+
+    let v_r = open_archive_session(&store, &rar_out.to_string_lossy(), Some("rarpw"), "auto").unwrap();
+    let out_own = tmp.path().join("out_own_rar");
+    let mut ex_req = make_extract_req(&v_r.session_id, &out_own);
+    ex_req.password = Some("rarpw".into());
+    extract_archive_session(&store, &ex_req, &settings, test_reporter("exr", "extract")).unwrap();
+    let f1 = find_file_named(&out_own, "hello.txt").unwrap();
+    assert_eq!(fs::read(f1).unwrap(), t1);
+    let f2 = find_file_named(&out_own, "data.bin").unwrap();
+    assert_eq!(fs::read(f2).unwrap(), t2);
+
+    // Multi-volume RAR via Builder volume_size (2.5MB random-ish data, 1MB volumes)
+    let big_dir = tmp.path().join("rbig");
+    fs::create_dir_all(&big_dir).unwrap();
+    let big_data: Vec<u8> = {
+        let mut s: u32 = 0x87654321;
+        let mut v = Vec::with_capacity(2_500_000);
+        while v.len() < 2_500_000 {
+            s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        v.truncate(2_500_000);
+        v
+    };
+    fs::write(big_dir.join("payload.dat"), &big_data).unwrap();
+    let mv_rar_base = tmp.path().join("mvr.rar");
+    let mut mreq = make_compress_req(vec![big_dir.to_string_lossy().to_string()], &mv_rar_base, "rar");
+    mreq.volume_size_mb = 1;
+    mreq.password = String::new();
+    mreq.encrypt_headers = false;
+    let mres = compress_files(&mreq, test_reporter("rmv", "compress")).unwrap();
+    let first_rar = mres.output_files.iter().find(|p| p.ends_with(".part1.rar") || p.ends_with(".rar")).cloned();
+    let first_rar = PathBuf::from(first_rar.expect("first RAR volume output"));
+    assert!(mres.output_files.len() >= 2, "expected >=2 RAR volumes, got {:?}", mres.output_files);
+    println!("RAR volume outputs (count={}): {:?}", mres.output_files.len(), mres.output_files);
+
+    let v_m = open_archive_session(&store, &first_rar.to_string_lossy(), None, "auto").unwrap();
+    assert!(v_m.info.multi_volume, "RAR multi-volume flag should be true");
+    let out_mr = tmp.path().join("out_mr");
+    extract_archive_session(&store, &make_extract_req(&v_m.session_id, &out_mr), &settings, test_reporter("emr", "extract")).unwrap();
+    let got = find_file_named(&out_mr, "payload.dat").expect("payload.dat from multivol RAR");
+    assert_eq!(fs::read(got).unwrap(), big_data);
+}
+
+#[test]
+fn tar_gz_zst_xz_bz2_and_single_streams_and_cpio_cab() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("tsrc");
+    let (t1, t2) = write_sample_tree(&src);
+    let settings = default_settings();
+    let store = SessionStore::new();
+
+    for fmt in ["tar", "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lzma", "tar.lz", "tar.z", "tar.lz4", "tar.br"] {
+        let ext = fmt.trim_start_matches("tar");
+        let _ = ext;
+        let dest = tmp.path().join(format!("arch.{}", fmt));
+        let req = make_compress_req(vec![src.to_string_lossy().to_string()], &dest, fmt);
+        compress_files(&req, test_reporter("tc", "compress")).unwrap();
+
+        let v = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+        assert!(v.entries.iter().any(|e| e.name == "hello.txt"), "{} must list hello.txt, got {:?}", fmt, v.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>());
+        let out = tmp.path().join(format!("out_{}", fmt.replace('.', "_")));
+        extract_archive_session(&store, &make_extract_req(&v.session_id, &out), &settings, test_reporter("te", "extract")).unwrap();
+        let f1 = find_file_named(&out, "hello.txt").expect("hello.txt extracted");
+        assert_eq!(fs::read(f1).unwrap(), t1, "tar format {} text mismatch", fmt);
+        let f2 = find_file_named(&out, "data.bin").unwrap();
+        assert_eq!(fs::read(f2).unwrap(), t2, "tar format {} bin mismatch", fmt);
+    }
+
+    // Single file compression formats
+    let single_src = tmp.path().join("single.txt");
+    let single_data = b"single stream payload - Pakpak pure Rust!".repeat(2000);
+    fs::write(&single_src, &single_data).unwrap();
+    for fmt in ["gz", "bz2", "xz", "zst", "lzma", "lz", "lz4", "br", "z"] {
+        let dest = tmp.path().join(format!("single.txt.{}", fmt));
+        let req = make_compress_req(vec![single_src.to_string_lossy().to_string()], &dest, fmt);
+        compress_files(&req, test_reporter("sc", "compress")).unwrap();
+        let v = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+        let out = tmp.path().join(format!("sout_{}", fmt));
+        extract_archive_session(&store, &make_extract_req(&v.session_id, &out), &settings, test_reporter("se", "extract")).unwrap();
+        assert_eq!(fs::read(out.join("single.txt")).unwrap(), single_data, "single {} mismatch", fmt);
+    }
+
+    // CPIO + CAB via engine
+    for fmt in ["cpio", "cpio.gz", "cpio.xz", "cab"] {
+        let dest = tmp.path().join(format!("c_{}", fmt.replace('.', "_")));
+        let req = make_compress_req(vec![src.to_string_lossy().to_string()], &dest, fmt);
+        compress_files(&req, test_reporter("cc", "compress")).unwrap();
+        let v = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+        let out = tmp.path().join(format!("cout_{}", fmt.replace('.', "_")));
+        extract_archive_session(&store, &make_extract_req(&v.session_id, &out), &settings, test_reporter("ce", "extract")).unwrap();
+        let f1 = find_file_named(&out, "hello.txt").unwrap();
+        assert_eq!(fs::read(f1).unwrap(), t1, "container {} mismatch", fmt);
+    }
+}
+
+fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    fn walk(d: &Path, name: &str) -> Option<PathBuf> {
+        for e in fs::read_dir(d).ok()?.filter_map(|x| x.ok()) {
+            let p = e.path();
+            if p.is_dir() {
+                if let Some(f) = walk(&p, name) {
+                    return Some(f);
+                }
+            } else if e.file_name().to_string_lossy() == name {
+                return Some(p);
+            }
+        }
+        None
+    }
+    walk(dir, name)
+}
+
+fn dir_has_files(dir: &Path) -> bool {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.filter_map(|x| x.ok()) {
+            if e.path().is_file() || dir_has_files(&e.path()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Serialize tests that mutate shared HKCU file-association / context-menu keys so they never
+// race each other (deleting a parent key while another test writes under it causes ERROR_KEY_DELETED).
+#[cfg(windows)]
+static HKCU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn hkcu_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    HKCU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_file_association_lifecycle_non_destructive() {
+    let _guard = hkcu_test_guard();
+    use pakpak_lib::win32;
+    use pakpak_lib::win_assoc;
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    // Ensure test doesn't clobber the user's .zip default association
+    let zip_default_before = win32::effective_prog_id(".zip");
+
+    // Snapshot any pre-existing HKCU .cpio override to restore afterwards
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let cpio_key_path = r"Software\Classes\.cpio";
+    let orig_default_val: Option<String> = hkcu
+        .open_subkey_with_flags(cpio_key_path, KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok());
+    let orig_hkcr_default: String = RegKey::predef(HKEY_CLASSES_ROOT)
+        .open_subkey_with_flags(".cpio", KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok())
+        .unwrap_or_default();
+    let orig_user_choice: String = hkcu
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.cpio\UserChoice",
+            KEY_READ,
+        )
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("ProgId").ok())
+        .unwrap_or_default();
+    let orig_explicit_prog = if !orig_user_choice.trim().is_empty() {
+        orig_user_choice.trim().to_string()
+    } else if let Some(v) = &orig_default_val {
+        if !v.trim().is_empty() {
+            v.trim().to_string()
+        } else {
+            orig_hkcr_default.trim().to_string()
+        }
+    } else {
+        orig_hkcr_default.trim().to_string()
+    };
+
+    let result: pakpak_lib::errors::AppResult<()> = (|| {
+        // 1. Register ProgIDs, Capabilities, OpenWithProgids silently (non-destructive)
+        win_assoc::ensure_registered()?;
+        let classes = hkcu.open_subkey_with_flags(r"Software\Classes", KEY_READ)?;
+        let (cmd_k, _) = classes.create_subkey(r"Pakpak.cpio\shell\open\command")?;
+        let cmd: String = cmd_k.get_value("")?;
+        assert!(cmd.contains("Pakpak") && cmd.contains("%1"), "command value: {}", cmd);
+
+        // Check Capabilities & RegisteredApplications entries exist
+        let cap_k = hkcu.open_subkey(r"Software\Pakpak\Capabilities\FileAssociations")?;
+        let fa: String = cap_k.get_value(".cpio")?;
+        assert_eq!(fa, "Pakpak.cpio");
+        let regapps = hkcu.open_subkey(r"Software\RegisteredApplications")?;
+        let ra: String = regapps.get_value("Pakpak")?;
+        assert!(ra.contains("Pakpak"));
+
+        // 2. "关联后缀名" (Open With only, must NOT change default or report is_default=true)
+        let st = win_assoc::set_open_with_association(&[".cpio".to_string()], true)?;
+        let row = st.iter().find(|r| r.ext == ".cpio").expect("cpio status row");
+        assert!(row.associated, "OpenWithProgids association should be present");
+        let expected_default = orig_explicit_prog.eq_ignore_ascii_case("Pakpak.cpio");
+        assert_eq!(
+            row.is_default, expected_default,
+            "OpenWithProgids candidate must not be reported as default (handler={})",
+            row.current_handler
+        );
+        if !expected_default {
+            // AssocQueryStringW falls back to OpenWithProgids -> Pakpak.cpio, but statuses() must not.
+            assert_eq!(win32::effective_prog_id(".cpio"), "Pakpak.cpio");
+            assert_ne!(row.current_handler, "Pakpak.cpio");
+            if orig_explicit_prog.is_empty() {
+                assert!(
+                    row.current_handler.is_empty(),
+                    "candidate-only row with no real default should have empty current_handler, got {}",
+                    row.current_handler
+                );
+            }
+        }
+        // Unrelated extensions' real defaults must stay non-Pakpak
+        if !zip_default_before.eq_ignore_ascii_case("Pakpak.zip") {
+            let zip_row = st.iter().find(|r| r.ext == ".zip").unwrap();
+            assert!(!zip_row.is_default, ".zip (handler={}) must not be reported as Pakpak default", zip_row.current_handler);
+        }
+
+        // 3. Set default for this single test extension
+        let st_def = win_assoc::set_associations(&[".cpio".to_string()], true)?;
+        let row_def = st_def.iter().find(|r| r.ext == ".cpio").unwrap();
+        assert!(row_def.is_default, ".cpio should now be default to Pakpak (handler={})", row_def.current_handler);
+        assert_eq!(win32::effective_prog_id(".cpio"), "Pakpak.cpio", "effective_prog_id via shlwapi must return Pakpak.cpio when set");
+
+        // 4. Remove default & remove OpenWith association
+        let _ = win_assoc::set_associations(&[".cpio".to_string()], false)?;
+        let st_off = win_assoc::set_open_with_association(&[".cpio".to_string()], false)?;
+        let row_off = st_off.iter().find(|r| r.ext == ".cpio").unwrap();
+        assert!(!row_off.is_default, ".cpio default to Pakpak should be removed");
+        assert!(!row_off.associated, ".cpio OpenWith association should be removed");
+        assert_ne!(win32::effective_prog_id(".cpio"), "Pakpak.cpio", "after removal effective_prog_id must not be Pakpak.cpio");
+        Ok(())
+    })();
+
+    // Always restore original .cpio HKCU default value precisely (None means delete default value, NOT write "")
+    if let Ok((k, _)) = hkcu.create_subkey(cpio_key_path) {
+        let _ = k.delete_value("");
+        if let Some(v) = &orig_default_val {
+            let _ = k.set_value("", v);
+        }
+    }
+    // Remove test OpenWithProgids marker we may have created during setup
+    let _ = win_assoc::set_open_with_association(&[".cpio".to_string()], false);
+
+    result.unwrap();
+    let zip_default_after = win32::effective_prog_id(".zip");
+    assert_eq!(zip_default_before, zip_default_after, ".zip default must NOT be altered by tests");
+    println!("association lifecycle test passed; .zip default untouched = {}", zip_default_after);
+}
+
+#[cfg(windows)]
+#[test]
+fn context_menu_lifecycle_non_destructive() {
+    let _guard = hkcu_test_guard();
+    use pakpak_lib::types::ContextMenuOptions;
+    use pakpak_lib::{shell_menu, win32};
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let zip_before = win32::effective_prog_id(".zip");
+
+    let result: pakpak_lib::errors::AppResult<()> = (|| {
+        let opts = ContextMenuOptions {
+            enabled: true,
+            archive_menu: true,
+            open_item: true,
+            extract_here: true,
+            extract_to: true,
+            compress_item: true,
+            background_item: true,
+        };
+        let st = shell_menu::apply(&opts)?;
+        assert!(st.is_windows);
+        assert!(st.enabled);
+        assert!(st.open_item && st.extract_here && st.extract_to);
+        assert!(st.compress_item && st.background_item);
+        assert_eq!(st.archive_ext_registered, st.archive_ext_total);
+        assert!(st.archive_ext_total > 20, "expected rich archive extension coverage");
+
+        let pakpak_key = hkcu.open_subkey_with_flags(
+            r"Software\Classes\SystemFileAssociations\.zip\shell\Pakpak",
+            KEY_READ,
+        )?;
+        let sub_cmds: String = pakpak_key.get_value("SubCommands")?;
+        assert_eq!(sub_cmds, "Pakpak.Open;Pakpak.ExtractHere;Pakpak.ExtractTo");
+        let mui: String = pakpak_key.get_value("MUIVerb")?;
+        assert_eq!(mui, "Pakpak");
+
+        let eh_cmd_k = hkcu.open_subkey_with_flags(
+            r"Software\Classes\SystemFileAssociations\.zip\shell\Pakpak\shell\Pakpak.ExtractHere\command",
+            KEY_READ,
+        )?;
+        let eh_cmd: String = eh_cmd_k.get_value("")?;
+        assert!(eh_cmd.ends_with(r#"--extract-here "%1""#) && eh_cmd.starts_with('"'), "cmd={eh_cmd}");
+
+        let bg_cmd_k = hkcu.open_subkey_with_flags(
+            r"Software\Classes\Directory\Background\shell\Pakpak\command",
+            KEY_READ,
+        )?;
+        let bg_cmd: String = bg_cmd_k.get_value("")?;
+        assert!(bg_cmd.ends_with(r#"--compress-here "%V""#), "bg_cmd={bg_cmd}");
+
+        // Disable just extract-here: subkey removed and SubCommands pruned, others untouched
+        let opts2 = ContextMenuOptions { extract_here: false, ..opts };
+        let st2 = shell_menu::apply(&opts2)?;
+        assert!(!st2.extract_here && st2.extract_to && st2.open_item);
+        assert!(hkcu
+            .open_subkey_with_flags(
+                r"Software\Classes\SystemFileAssociations\.zip\shell\Pakpak\shell\Pakpak.ExtractHere",
+                KEY_READ,
+            )
+            .is_err());
+        let pk2 = hkcu.open_subkey_with_flags(
+            r"Software\Classes\SystemFileAssociations\.zip\shell\Pakpak",
+            KEY_READ,
+        )?;
+        let sc2: String = pk2.get_value("SubCommands")?;
+        assert_eq!(sc2, "Pakpak.Open;Pakpak.ExtractTo");
+
+        // Full unregister removes every key we created
+        shell_menu::unregister_all()?;
+        let st_off = shell_menu::status()?;
+        assert!(!st_off.enabled);
+        for p in [
+            r"Software\Classes\SystemFileAssociations\.zip\shell\Pakpak",
+            r"Software\Classes\*\shell\PakpakCompress",
+            r"Software\Classes\Directory\shell\PakpakCompress",
+            r"Software\Classes\Directory\Background\shell\Pakpak",
+        ] {
+            assert!(hkcu.open_subkey_with_flags(p, KEY_READ).is_err(), "leftover key: {p}");
+        }
+        Ok(())
+    })();
+
+    let _ = shell_menu::unregister_all();
+    let zip_after = win32::effective_prog_id(".zip");
+    assert_eq!(zip_before, zip_after, "context menu registration must never alter .zip default");
+    result.unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn uninstall_cleanup_and_reregistration_roundtrip() {
+    let _guard = hkcu_test_guard();
+    use pakpak_lib::types::ContextMenuOptions;
+    use pakpak_lib::{shell_menu, win32, win_assoc};
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let zip_before = win32::effective_prog_id(".zip");
+
+    let result: pakpak_lib::errors::AppResult<()> = (|| {
+        // Ensure baseline registered state so roundtrip is deterministic
+        win_assoc::ensure_registered()?;
+        shell_menu::apply(&ContextMenuOptions {
+            enabled: true,
+            compress_item: true,
+            background_item: true,
+            ..ContextMenuOptions::default()
+        })?;
+        shell_menu::unregister_all()?;
+        win_assoc::unregister_all()?;
+
+        // All Pakpak ProgIDs, OpenWithProgids values, Capabilities, RegisteredApplications, menus removed
+        assert!(hkcu.open_subkey(r"Software\Classes\Pakpak.zip").is_err());
+        assert!(hkcu.open_subkey(r"Software\Classes\Pakpak.cpio").is_err());
+        assert!(hkcu.open_subkey(r"Software\Pakpak\Capabilities").is_err());
+        assert!(hkcu.open_subkey(r"Software\Classes\SystemFileAssociations\.zip\shell\Pakpak").is_err());
+        assert!(hkcu.open_subkey(r"Software\Classes\*\shell\PakpakCompress").is_err());
+        if let Ok(ra) = hkcu.open_subkey_with_flags(r"Software\RegisteredApplications", KEY_READ) {
+            assert!(ra.get_value::<String, _>("Pakpak").is_err());
+        }
+        // Never touches other apps' defaults
+        assert_eq!(win32::effective_prog_id(".zip"), zip_before);
+
+        // Re-registering restores our non-default OpenWith/ProgID/Capabilities footprint cleanly
+        win_assoc::ensure_registered()?;
+        assert!(hkcu.open_subkey(r"Software\Classes\Pakpak.zip\shell\open\command").is_ok());
+        assert!(hkcu.open_subkey(r"Software\Pakpak\Capabilities\FileAssociations").is_ok());
+        Ok(())
+    })();
+
+    // Always restore standard non-context-menu startup footprint
+    let _ = shell_menu::unregister_all();
+    let _ = win_assoc::ensure_registered();
+    assert_eq!(win32::effective_prog_id(".zip"), zip_before);
+    result.unwrap();
+}

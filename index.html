@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pakpak</title>
+  </head>
+  <body>
+    <div id="app-window">
+      <header id="titlebar" data-tauri-drag-region>
+        <div class="tb-left">
+          <span id="title-logo" class="title-logo" title="Pakpak Pakpak"></span>
+          <button class="tb-btn" id="btn-nav-back" title="后退 (Alt+←)"></button>
+          <button class="tb-btn" id="btn-nav-fwd" title="前进 (Alt+→)"></button>
+          <button class="tb-btn" id="btn-title-up" title="向上 (Alt+↑)"></button>
+          <button class="tb-btn" id="btn-title-refresh" title="刷新 (F5)"></button>
+          <button class="tb-btn" id="btn-edit-path" title="编辑地址栏"></button>
+        </div>
+        <div class="tb-search-wrap">
+          <div class="search-box">
+            <span id="search-ic" class="muted-ic"></span>
+            <input id="search-input" type="text" spellcheck="false" autocomplete="off" placeholder="搜索 (Ctrl+F)" />
+            <button class="tb-btn tiny hidden" id="btn-search-clear" title="清除搜索"></button>
+          </div>
+          <button class="tb-btn" id="btn-history-btn" title="浏览历史记录"></button>
+          <div class="dropdown-menu hidden" id="history-menu"></div>
+        </div>
+        <div class="tb-window-controls">
+          <button class="win-btn" id="win-min" title="最小化"></button>
+          <button class="win-btn" id="win-max" title="最大化"></button>
+          <button class="win-btn win-close" id="win-close" title="关闭"></button>
+        </div>
+      </header>
+
+      <div id="tabbar">
+        <div id="tabs-strip" class="tabs-strip"></div>
+        <button class="tb-btn tab-plus" id="btn-new-tab" title="打开压缩包 (Ctrl+O)"></button>
+        <div class="tabbar-spacer" data-tauri-drag-region></div>
+        <button class="tb-btn" id="btn-pane-top" title="详细信息窗格"></button>
+      </div>
+
+      <div id="body-layout">
+        <aside id="sidebar">
+          <div class="side-scroll">
+            <button class="side-item side-home" id="side-home"></button>
+            <div class="side-section-title" id="side-fav-title">收藏夹</div>
+            <div class="quick-grid" id="quick-grid"></div>
+
+            <div class="side-section-title" id="side-pc-title">此电脑</div>
+            <div id="side-locations"></div>
+
+            <div class="side-item" id="side-network"></div>
+
+            <div class="side-section-title side-recent-head">
+              <span>最近压缩包</span>
+              <button class="mini-link" id="btn-clear-recent" title="清空最近打开记录">清空</button>
+            </div>
+            <div id="side-recent"></div>
+          </div>
+          <div class="side-footer">
+            <div class="side-footer-top">
+              <button class="update-pill" id="btn-about" title="关于 Pakpak 与版本信息">更新</button>
+              <button class="tb-btn" id="btn-about-dl" title="许可证与算法说明"></button>
+            </div>
+            <div class="side-footer-bottom">
+              <button class="tb-btn" id="btn-settings-side" title="设置 (Ctrl+,)"></button>
+              <span class="flex-spacer"></span>
+              <button class="tb-btn" id="btn-plus-side" title="新建压缩包"></button>
+              <button class="tb-btn" id="btn-pkg-side" title="打开压缩包"></button>
+              <button class="tb-btn" id="btn-trash-side" title="删除选中项（本地移入回收站）"></button>
+            </div>
+          </div>
+        </aside>
+
+        <main id="main-col">
+          <section id="explorer-card">
+            <div class="addr-row">
+              <button class="tb-btn addr-up" id="btn-up" title="向上一级"></button>
+              <div class="addr-pill" id="addr-pill">
+                <span id="addr-chev" class="addr-chev"></span>
+                <div id="breadcrumb" class="breadcrumb"></div>
+                <input id="address-input" class="address-input hidden" spellcheck="false" />
+                <button class="tb-btn addr-drop" id="btn-addr-drop" title="地址栏历史下拉"></button>
+              </div>
+              <div class="addr-actions">
+                <button class="tool-btn" id="addr-open-archive" title="打开压缩包"></button>
+                <button class="tool-btn" id="addr-new-archive" title="新建压缩包"></button>
+                <button class="tool-btn" id="addr-settings" title="设置"></button>
+              </div>
+              <div class="dropdown-menu hidden" id="addr-history-menu"></div>
+            </div>
+
+            <div class="toolbar-row">
+              <button class="tool-btn" id="tool-new-folder" title="新建文件夹（本地）"></button>
+              <button class="tool-btn" id="tool-cut" title="剪切"></button>
+              <button class="tool-btn" id="tool-copy-file" title="复制文件/文件夹"></button>
+              <button class="tool-btn" id="tool-paste" title="粘贴到当前本地目录"></button>
+              <button class="tool-btn" id="tool-rename" title="重命名"></button>
+              <button class="tool-btn" id="tool-delete" title="删除"></button>
+              <span class="tool-sep"></span>
+              <button class="tool-btn" id="tool-extract" title="解压…"></button>
+              <button class="tool-btn" id="tool-extract-here" title="按默认设置一键解压"></button>
+              <button class="tool-btn" id="tool-add-archive" title="添加到压缩包 / 打包所选"></button>
+              <button class="tool-btn" id="tool-test" title="测试压缩包完整性"></button>
+              <button class="tool-btn" id="tool-lock" title="密码设置"></button>
+              <span class="tool-flex"></span>
+              <div class="toolbar-right">
+                <button class="tool-btn" id="tool-sort" title="排序方式"></button>
+                <div class="dropdown-menu hidden" id="sort-menu"></div>
+                <button class="tool-btn" id="tool-view" title="切换列表密度"></button>
+                <button class="tool-btn" id="tool-more" title="更多操作"></button>
+                <div class="dropdown-menu hidden" id="more-menu"></div>
+                <button class="tool-btn" id="tool-details-pane" title="详细信息窗格"></button>
+              </div>
+            </div>
+
+            <div id="content-wrap" class="content-wrap">
+              <div id="list-pane" class="list-pane">
+                <div id="column-headers" class="column-headers">
+                  <div class="col-h" data-sort="name">名称</div>
+                  <div class="col-h col-status-h" title="状态"></div>
+                  <div class="col-h" data-sort="modified">修改日期</div>
+                  <div class="col-h" data-sort="type">类型</div>
+                  <div class="col-h col-size-h" data-sort="size">大小 <span class="sort-caret">⌄</span></div>
+                </div>
+                <div id="list-viewport" class="list-viewport" tabindex="0">
+                  <div id="list-spacer" class="list-spacer">
+                    <div id="list-rows" class="list-rows"></div>
+                  </div>
+                  <div id="empty-state" class="empty-state hidden"></div>
+                </div>
+                <div id="home-view" class="home-view hidden"></div>
+              </div>
+              <aside id="details-pane" class="details-pane hidden"></aside>
+            </div>
+          </section>
+          <footer id="statusbar" class="statusbar">
+            <span id="status-count" class="status-item"></span>
+            <span class="status-divider" id="status-divider"></span>
+            <span id="status-selection" class="status-item"></span>
+            <span class="flex-spacer"></span>
+            <span id="status-encoding" class="status-encoding" title="ZIP 文件名编码设置"></span>
+            <span class="status-bm" id="status-bm"></span>
+          </footer>
+        </main>
+      </div>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="context-menu" class="context-menu hidden"></div>
+    <div id="toast-root" class="toast-root"></div>
+    <div id="task-root" class="task-root"></div>
+    <div id="top-loading-bar" class="top-loading-bar hidden"></div>
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <div class="drop-card">
+        <div id="drop-ic"></div>
+        <h2>松开鼠标以打开或打包</h2>
+        <p>压缩包将直接在 Pakpak 中打开；普通文件/文件夹将加入新建压缩包列表</p>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,16 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+.tauri/
+*.log
+.DS_Store
+Thumbs.db
+.tmp-crates/
+.pip-pkgs/
+.tmp-offscreen-verify/
+scripts/.build-logs/
+.workbuddy/
+setup.inf
+setup.rpt
+release/
