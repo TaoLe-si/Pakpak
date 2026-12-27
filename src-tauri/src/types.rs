@@ -282,6 +282,14 @@ pub struct ContextMenuStatus {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DragPrepareResult {
+    pub staging_dir: String,
+    pub items: Vec<String>,
+    pub icon_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviewResult {
     pub kind: String, // "text" | "image" | "binary" | "too_large"
     pub content: String,

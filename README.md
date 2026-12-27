@@ -20,6 +20,11 @@ Pakpak **不捆绑、不调用 7-Zip、WinRAR 或任何外部解压可执行程�
   - **XAR 解析器**（`xar.rs`）：自研轻量 XML TOC 解析器（实体转义、嵌套 `<file>`）、zlib 解压 TOC、堆块 raw/gzip/zlib/bzip2/lzma 流式解码。
   - **Unix `.Z`（LZC）LZW 压缩与解压器**（`z_lzw.rs`）：严格实现 ncompress 的 LSB 位打包、`n_bits × 8` 组对齐宽度增长（`boff` 基准）与 CLEAR 块重置。**已与 GNU `gzip -dc` 做双向字节级交叉验证**（5 组真实 `compress` 样本解码 SHA256 完全一致，6 组自研编码样本经 GNU `gzip -dc` 还原 100% 一致）。
 
+## 文件拖出与下拉控件细节
+
+- **从压缩包直接拖出文件 / 文件夹到资源管理器、桌面或任意本地目录**：在归档文件列表按住左键拖动选中项（单选或 Ctrl/Shift 多选，支持整个文件夹）到目标窗口松开即可（复制效果 `DROPEFFECT_COPY`）。流程为：前端 `mousedown` + 6px 位移阈值判定拖拽 → 后端 `extract_for_drag` 将选中项流式解压到 `%TEMP%\PakpakDrag\` 私有暂存目录（自动去除「父目录与子项同时选中」的重复项，带密码重试）→ 官方 `tauri-plugin-drag` 发起纯 Rust Win32 OLE `DoDragDrop`（`CF_HDROP`）系统拖拽。取消拖拽 2 秒后、成功放置 45 秒后自动清理暂存目录，程序启动时还会清扫超过 2 小时的遗留暂存目录。
+- **自绘 Fluent 下拉框（替代原生 `<select>` 系统弹出菜单）**：原生 `<select>` 在 Windows WebView2 里弹出的是系统 Win32 菜单，滚动条与配色不受页面 CSS 控制。`src/select.ts` 将所有弹窗与设置页内的 `<select>` 增强为自绘下拉面板（挂在 `document.body` 下 `position: fixed` 定位，不会被弹窗 `overflow` 裁剪），支持分组标题、选中态对勾、赤陶色高亮、键盘上下键/Enter/Esc 导航与外部点击关闭，滚动条统一使用全局细圆角样式；底层原生 `<select>` 的值与 `change` 事件保持同步，原业务逻辑零改动。
+
 ## 支持格式一览
 
 ### 解压与浏览

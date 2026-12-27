@@ -1,4 +1,5 @@
 import { api, errMessage, pickLocalFiles, pickLocalFolder, saveArchivePath } from "./api";
+import { closeOpenFluentSelect, enhanceSelectsIn } from "./select";
 import { appLogo, icon } from "./icons";
 import { escapeHtml, formatBytes } from "./format";
 import type {
@@ -25,7 +26,13 @@ export function hasOpenModals(): boolean {
 }
 
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape" || modalStack.length === 0) return;
+  if (e.key !== "Escape") return;
+  if (closeOpenFluentSelect()) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+  if (modalStack.length === 0) return;
   const top = modalStack[modalStack.length - 1];
   if (!top.busy) {
     e.preventDefault();
@@ -87,6 +94,7 @@ export function openModal(opts: {
       busy: false,
       close(val?: unknown) {
         if (resolved) return;
+        closeOpenFluentSelect();
         resolved = true;
         const idx = modalStack.indexOf(entry);
         if (idx >= 0) modalStack.splice(idx, 1);
@@ -131,6 +139,7 @@ export function openModal(opts: {
     }
 
     opts.onMount?.(modalEl, entry.close.bind(entry), entry);
+    enhanceSelectsIn(modalEl);
 
     // Autofocus first input
     setTimeout(() => {
@@ -323,6 +332,7 @@ export function showSettingsModal(ctx: {
       const navBtns = root.querySelectorAll<HTMLButtonElement>(".settings-nav-btn");
 
       const renderTab = () => {
+        closeOpenFluentSelect();
         body.style.cssText = "";
         navBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === activeTab));
         if (activeTab === "general") {
@@ -510,6 +520,7 @@ export function showSettingsModal(ctx: {
         } else if (activeTab === "about") {
           renderAboutTab(body);
         }
+        enhanceSelectsIn(body);
       };
 
       const loadAssociations = async () => {

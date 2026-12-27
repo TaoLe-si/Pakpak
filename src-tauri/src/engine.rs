@@ -1732,6 +1732,83 @@ fn single_codec_for_id(id: &str) -> Option<CodecKind> {
     }
 }
 
+/// Extracts selected archive entries (files and/or folders) into a staging directory for
+/// OS drag-out (`CF_HDROP`), returning the exact on-disk top-level paths to hand to `DoDragDrop`.
+pub fn extract_for_drag(
+    store: &SessionStore,
+    session_id: &str,
+    selected_paths: &[String],
+    password: Option<String>,
+    staging_dir: &Path,
+) -> AppResult<Vec<PathBuf>> {
+    let mut uniq: Vec<String> = Vec::new();
+    for p in selected_paths {
+        let clean = p.replace('\\', "/").trim_matches('/').to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        if !uniq.iter().any(|u| u == &clean) {
+            uniq.push(clean);
+        }
+    }
+    // Drop children already covered by a selected parent folder
+    let uniq_snapshot = uniq.clone();
+    uniq.retain(|p| !uniq_snapshot.iter().any(|other| other != p && p.starts_with(&format!("{other}/"))));
+    if uniq.is_empty() {
+        return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的项目"));
+    }
+
+    std::fs::create_dir_all(staging_dir)?;
+    let settings = AppSettings {
+        folder_mode: "direct".into(),
+        overwrite_mode: "overwrite".into(),
+        ..AppSettings::default()
+    };
+    let task_id = format!("drag-{}", chrono::Local::now().timestamp_millis());
+    let rep = std::sync::Arc::new(ProgressReporter::for_test(
+        &task_id,
+        "extract",
+        0,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let req = ExtractRequest {
+        session_id: session_id.to_string(),
+        dest_dir: staging_dir.to_string_lossy().to_string(),
+        selected_paths: uniq.clone(),
+        inner_prefix: String::new(),
+        folder_mode: Some("direct".into()),
+        overwrite_mode: Some("overwrite".into()),
+        password,
+        task_id,
+        open_after: false,
+    };
+    if let Err(e) = extract_archive_session(store, &req, &settings, rep) {
+        let _ = std::fs::remove_dir_all(staging_dir);
+        return Err(e);
+    }
+
+    let mut items: Vec<PathBuf> = Vec::new();
+    for p in &uniq {
+        if let Some(rel) = sanitize_relative_path(p) {
+            let full = staging_dir.join(rel);
+            if full.exists() {
+                items.push(full);
+            }
+        }
+    }
+    if items.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(staging_dir) {
+            for e in rd.flatten() {
+                items.push(e.path());
+            }
+        }
+    }
+    let items_snapshot = items.clone();
+    items.retain(|p| !items_snapshot.iter().any(|other| other != p && p.starts_with(other)));
+    items.sort();
+    Ok(items)
+}
+
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     if n < 1024 {

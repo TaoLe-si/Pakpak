@@ -344,6 +344,33 @@ fn dir_has_files(dir: &Path) -> bool {
 // Serialize tests that mutate shared HKCU file-association / context-menu keys so they never
 // race each other (deleting a parent key while another test writes under it causes ERROR_KEY_DELETED).
 #[cfg(windows)]
+fn read_zip_registry_default() -> String {
+    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(uc) = hkcu.open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.zip\UserChoice",
+        KEY_READ,
+    ) {
+        let p: String = uc.get_value("ProgId").unwrap_or_default();
+        if !p.trim().is_empty() {
+            return p.trim().to_string();
+        }
+    }
+    if let Ok(k) = hkcu.open_subkey_with_flags(r"Software\Classes\.zip", KEY_READ) {
+        let v: String = k.get_value("").unwrap_or_default();
+        if !v.trim().is_empty() {
+            return v;
+        }
+    }
+    RegKey::predef(HKEY_CLASSES_ROOT)
+        .open_subkey_with_flags(".zip", KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
 static HKCU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
@@ -361,7 +388,7 @@ fn windows_file_association_lifecycle_non_destructive() {
     use winreg::RegKey;
 
     // Ensure test doesn't clobber the user's .zip default association
-    let zip_default_before = win32::effective_prog_id(".zip");
+    let zip_default_before = read_zip_registry_default();
 
     // Snapshot any pre-existing HKCU .cpio override to restore afterwards
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -466,7 +493,7 @@ fn windows_file_association_lifecycle_non_destructive() {
     let _ = win_assoc::set_open_with_association(&[".cpio".to_string()], false);
 
     result.unwrap();
-    let zip_default_after = win32::effective_prog_id(".zip");
+    let zip_default_after = read_zip_registry_default();
     assert_eq!(zip_default_before, zip_default_after, ".zip default must NOT be altered by tests");
     println!("association lifecycle test passed; .zip default untouched = {}", zip_default_after);
 }
@@ -481,7 +508,7 @@ fn context_menu_lifecycle_non_destructive() {
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let zip_before = win32::effective_prog_id(".zip");
+    let zip_before = read_zip_registry_default();
 
     let result: pakpak_lib::errors::AppResult<()> = (|| {
         let opts = ContextMenuOptions {
@@ -557,7 +584,7 @@ fn context_menu_lifecycle_non_destructive() {
     })();
 
     let _ = shell_menu::unregister_all();
-    let zip_after = win32::effective_prog_id(".zip");
+    let zip_after = read_zip_registry_default();
     assert_eq!(zip_before, zip_after, "context menu registration must never alter .zip default");
     result.unwrap();
 }
@@ -572,7 +599,7 @@ fn uninstall_cleanup_and_reregistration_roundtrip() {
     use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let zip_before = win32::effective_prog_id(".zip");
+    let zip_before = read_zip_registry_default();
 
     let result: pakpak_lib::errors::AppResult<()> = (|| {
         // Ensure baseline registered state so roundtrip is deterministic
@@ -596,7 +623,7 @@ fn uninstall_cleanup_and_reregistration_roundtrip() {
             assert!(ra.get_value::<String, _>("Pakpak").is_err());
         }
         // Never touches other apps' defaults
-        assert_eq!(win32::effective_prog_id(".zip"), zip_before);
+        assert_eq!(read_zip_registry_default(), zip_before);
 
         // Re-registering restores our non-default OpenWith/ProgID/Capabilities footprint cleanly
         win_assoc::ensure_registered()?;
@@ -608,6 +635,61 @@ fn uninstall_cleanup_and_reregistration_roundtrip() {
     // Always restore standard non-context-menu startup footprint
     let _ = shell_menu::unregister_all();
     let _ = win_assoc::ensure_registered();
-    assert_eq!(win32::effective_prog_id(".zip"), zip_before);
+    assert_eq!(read_zip_registry_default(), zip_before);
     result.unwrap();
+}
+
+#[test]
+fn archive_drag_out_extracts_selected_files_and_folders_without_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let _ = write_sample_tree(&src);
+    let archive_path = tmp.path().join("drag-sample.zip");
+    let req = make_compress_req(
+        vec![
+            src.join("docs").to_string_lossy().to_string(),
+            src.join("readme.md").to_string_lossy().to_string(),
+        ],
+        &archive_path,
+        "zip",
+    );
+    compress_ok(&req);
+
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &archive_path.to_string_lossy(), None, "auto").unwrap();
+    assert!(view.session_id.len() > 0);
+
+    // 1. Selecting folder "docs" AND its descendant "docs/hello.txt" must dedupe to just the folder
+    let st1 = tmp.path().join("staging-1");
+    let items1 = pakpak_lib::engine::extract_for_drag(
+        &store,
+        &view.session_id,
+        &["docs".to_string(), "docs/hello.txt".to_string(), "readme.md".to_string()],
+        None,
+        &st1,
+    )
+    .unwrap();
+    assert_eq!(items1.len(), 2, "expected folder + readme.md, got {items1:?}");
+    assert!(items1.iter().all(|p| p.parent() == Some(st1.as_path())));
+    assert!(st1.join("docs").join("sub").join("data.bin").is_file());
+    assert!(st1.join("docs").join("hello.txt").is_file());
+    assert!(st1.join("readme.md").is_file());
+
+    // 2. Selecting two nested files from inside a subfolder without parent dir -> both exact paths returned
+    let st2 = tmp.path().join("staging-2");
+    let items2 = pakpak_lib::engine::extract_for_drag(
+        &store,
+        &view.session_id,
+        &["docs/hello.txt".to_string(), "docs/sub/data.bin".to_string()],
+        None,
+        &st2,
+    )
+    .unwrap();
+    assert_eq!(items2.len(), 2);
+    assert!(st2.join("docs").join("hello.txt").is_file());
+    assert!(st2.join("docs").join("sub").join("data.bin").is_file());
+
+    // 3. Empty selection must be rejected cleanly and staging cleaned up by caller
+    let st3 = tmp.path().join("staging-3");
+    assert!(pakpak_lib::engine::extract_for_drag(&store, &view.session_id, &[], None, &st3).is_err());
 }

@@ -44,6 +44,12 @@ export interface PendingAction {
   path: string;
 }
 
+export interface DragPrepareResult {
+  stagingDir: string;
+  items: string[];
+  iconBase64: string;
+}
+
 export interface EntryInfo {
   id: number;
   path: string;

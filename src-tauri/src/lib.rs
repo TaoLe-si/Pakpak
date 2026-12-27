@@ -605,6 +605,81 @@ async fn apply_context_menu(
     .await
 }
 
+fn drag_staging_root() -> PathBuf {
+    std::env::temp_dir().join("PakpakDrag")
+}
+
+/// Removes abandoned drag staging folders older than 2 hours (called once on startup).
+fn cleanup_stale_drag_staging() {
+    let root = drag_staging_root();
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        let cutoff = std::time::Duration::from_secs(2 * 3600);
+        for entry in rd.flatten() {
+            if let Ok(md) = entry.metadata() {
+                if md.is_dir() {
+                    if let Ok(modified) = md.modified() {
+                        if modified.elapsed().map(|d| d > cutoff).unwrap_or(false) {
+                            let _ = std::fs::remove_dir_all(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn prepare_archive_drag(
+    session_id: String,
+    selected_paths: Vec<String>,
+    password: Option<String>,
+    sessions: State<'_, Arc<SessionStore>>,
+) -> AppResult<types::DragPrepareResult> {
+    let ss = sessions.inner().clone();
+    spawn_heavy(move || {
+        let root = drag_staging_root();
+        std::fs::create_dir_all(&root)?;
+        let staging = root.join(format!("drag-{}-{}", chrono::Local::now().timestamp_millis(), std::process::id()));
+        std::fs::create_dir_all(&staging)?;
+        let items = match engine::extract_for_drag(&ss, &session_id, &selected_paths, password, &staging) {
+            Ok(v) if !v.is_empty() => v,
+            Ok(_) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(ApiError::new("EMPTY_DRAG", "未提取到可拖出的文件或文件夹"));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+        };
+        use base64::Engine as _;
+        let icon_b64 = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../icons/32x32.png") as &[u8]);
+        Ok(types::DragPrepareResult {
+            staging_dir: staging.to_string_lossy().to_string(),
+            items: items.into_iter().map(|p| p.to_string_lossy().to_string()).collect(),
+            icon_base64: icon_b64,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn cleanup_archive_drag(staging_dir: String) -> AppResult<bool> {
+    let root = drag_staging_root();
+    let target = PathBuf::from(&staging_dir);
+    if let (Ok(pr), Ok(tr)) = (root.canonicalize(), target.canonicalize()) {
+        let name_ok = tr
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("drag-"))
+            .unwrap_or(false);
+        if tr.parent() == Some(pr.as_path()) && name_ok {
+            std::fs::remove_dir_all(&tr)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 
 pub fn run() {
@@ -630,7 +705,8 @@ pub fn run() {
         .manage(Arc::new(TaskRegistry::new()))
         .manage(Arc::new(OffscreenStateHolder(off_cfg)))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_drag::init());
 
     if !off_enabled {
         // Single-instance forwarding (offscreen instances run independently and never focus user windows)
@@ -666,6 +742,7 @@ pub fn run() {
 
             let sm_bg = settings_manager.clone();
             std::thread::spawn(move || {
+                cleanup_stale_drag_staging();
                 if let Err(e) = win_assoc::ensure_registered() {
                     eprintln!("Pakpak association registration warning: {}", e.message);
                 }
@@ -750,6 +827,8 @@ pub fn run() {
             open_windows_default_apps,
             get_context_menu_status,
             apply_context_menu,
+            prepare_archive_drag,
+            cleanup_archive_drag,
         ]);
 
     let mut ctx = tauri::generate_context!();

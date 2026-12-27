@@ -1,4 +1,5 @@
 import "./style.css";
+import { openFluentSelectById } from "./select";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -37,6 +38,7 @@ import type {
   ArchiveInfo,
   ArchiveSessionView,
   CompressRequest,
+  DragPrepareResult,
   DriveInfo,
   EntryInfo,
   ExtractRequest,
@@ -2618,6 +2620,7 @@ function wireEvents(): void {
   // Virtualized list scrolling & selection
   el("list-viewport").addEventListener("scroll", () => renderVisibleSlice(), { passive: true });
   el("list-rows").addEventListener("click", (e) => {
+    if (Date.now() < suppressClickUntil) return;
     const rowEl = (e.target as HTMLElement).closest<HTMLElement>(".file-row");
     const t = activeTab();
     if (!rowEl) {
@@ -2675,6 +2678,46 @@ function wireEvents(): void {
     if ((e.target as HTMLElement).closest(".file-row")) return;
     e.preventDefault();
     openContextMenuForSelection(e.clientX, e.clientY);
+  });
+
+  // Drag files / folders OUT of an archive into Explorer / Desktop / any folder window
+  el("list-rows").addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    const t = activeTab();
+    if (t.kind !== "archive" || !t.sessionId) return;
+    const rowEl = (e.target as HTMLElement).closest<HTMLElement>(".file-row");
+    if (!rowEl) return;
+    const key = rowEl.dataset.key!;
+    const rawPaths = t.selected.has(key) ? Array.from(t.selected) : [key];
+    const validSet = new Set(t.entries.map((en) => en.path));
+    const entryPaths = rawPaths.filter((p) => validSet.has(p));
+    if (entryPaths.length === 0) return;
+    pendingArchiveDrag = {
+      startX: e.clientX,
+      startY: e.clientY,
+      entryPaths,
+      sessionId: t.sessionId,
+      archiveLabel: t.archiveInfo?.fileName || baseName(t.archivePath || "压缩包"),
+      password: t.password || null,
+      triggered: false,
+    };
+  });
+  window.addEventListener("mousemove", (e) => {
+    const pd = pendingArchiveDrag;
+    if (!pd || pd.triggered) return;
+    if ((e.buttons & 1) === 0) {
+      pendingArchiveDrag = null;
+      return;
+    }
+    if (Math.hypot(e.clientX - pd.startX, e.clientY - pd.startY) < 6) return;
+    pd.triggered = true;
+    suppressClickUntil = Date.now() + 600;
+    const copy = { ...pd };
+    pendingArchiveDrag = null;
+    void runArchiveDragOut(copy.entryPaths, copy.sessionId, copy.password, copy.archiveLabel);
+  });
+  window.addEventListener("mouseup", () => {
+    pendingArchiveDrag = null;
   });
 
   // Home view delegation
@@ -2946,6 +2989,9 @@ function setupTauriEvents(): void {
 }
 
 function handleDroppedPaths(paths: string[]): void {
+  // Ignore our own temporary drag-staging files (e.g. dropped back onto Pakpak)
+  paths = paths.filter((p) => !/[\\/]pakpakdrag[\\/]/i.test(p));
+  if (paths.length === 0 || isOffscreenMode) return;
   // Archives (or single file) -> open; non-archives -> prefill compress dialog
   const nonArchives = paths.filter((p) => !isArchiveExtName(baseName(p)));
   if (nonArchives.length === 0) {
@@ -2960,6 +3006,119 @@ function handleDroppedPaths(paths: string[]): void {
   } else {
     // Mix or multiple: prefill compress dialog with all dropped sources
     void openCompressDialogFlow(paths);
+  }
+}
+
+// ---------------- Archive drag-out to Explorer / Desktop ----------------
+
+interface PendingArchiveDrag {
+  startX: number;
+  startY: number;
+  entryPaths: string[];
+  sessionId: string;
+  archiveLabel: string;
+  password: string | null;
+  triggered: boolean;
+}
+
+let pendingArchiveDrag: PendingArchiveDrag | null = null;
+let suppressClickUntil = 0;
+let dragOutBusy = false;
+
+function getDragBadge(): HTMLDivElement {
+  let badge = document.getElementById("drag-out-status") as HTMLDivElement | null;
+  if (!badge) {
+    badge = document.createElement("div");
+    badge.id = "drag-out-status";
+    badge.className = "drag-out-status hidden";
+    badge.innerHTML = `<span class="spinner"></span><span class="drag-out-text"></span>`;
+    document.body.appendChild(badge);
+  }
+  return badge;
+}
+
+function showDragBadge(text: string, ready = false): void {
+  const b = getDragBadge();
+  b.classList.remove("hidden");
+  b.classList.toggle("ready", ready);
+  (b.querySelector(".drag-out-text") as HTMLElement).textContent = text;
+}
+
+function hideDragBadge(): void {
+  const b = document.getElementById("drag-out-status");
+  if (b) b.classList.add("hidden");
+}
+
+async function runArchiveDragOut(
+  entryPaths: string[],
+  sessionId: string,
+  initialPwd: string | null,
+  archiveLabel: string,
+): Promise<void> {
+  if (dragOutBusy) {
+    toast("已有一批文件正在准备拖出，请稍候", "info");
+    return;
+  }
+  dragOutBusy = true;
+  let pwd = initialPwd;
+  try {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      showDragBadge(`正在准备拖出 ${entryPaths.length} 项…（首次拖出需先释放到临时目录）`);
+      let res: DragPrepareResult;
+      try {
+        res = await api.prepareArchiveDrag(sessionId, entryPaths, pwd, genTaskId("drag"));
+      } catch (e) {
+        const code = errCode(e);
+        const pwdRelated =
+          code === "PASSWORD_REQUIRED" ||
+          code === "BAD_PASSWORD" ||
+          code === "BAD_PASSWORD_OR_CORRUPT" ||
+          code === "CHECKSUM_MISMATCH" ||
+          code === "CHECKSUM_OR_PASSWORD";
+        if (pwdRelated) {
+          hideDragBadge();
+          const entered = await askPassword(archiveLabel, pwd ? "密码错误，请重新输入" : "压缩包已加密，请输入密码以拖出文件");
+          if (!entered) return;
+          pwd = entered;
+          continue;
+        }
+        hideDragBadge();
+        toast("拖出失败：" + errMessage(e), "error");
+        return;
+      }
+
+      if (!res.items || res.items.length === 0) {
+        hideDragBadge();
+        toast("选中项为空，没有可拖出的文件", "info");
+        return;
+      }
+
+      // Offscreen mode: verify staging extraction & UI wiring without ever invoking OS DoDragDrop.
+      if (isOffscreenMode) {
+        document.body.dataset.dragStagingDir = res.stagingDir;
+        showDragBadge(`拖出就绪（离屏验证）：已提取 ${res.items.length} 项到暂存区`, true);
+        return;
+      }
+
+      showDragBadge(`正在拖拽 ${res.items.length} 项到目标文件夹…（Esc 取消）`);
+      try {
+        const outcome = await api.startDragFiles(res.items, res.iconBase64);
+        hideDragBadge();
+        // Explorer may copy asynchronously via CopyEngine; delay cleanup on successful drop.
+        const delay = outcome === "Dropped" ? 45_000 : 2_000;
+        window.setTimeout(() => {
+          api.cleanupArchiveDrag(res.stagingDir).catch(() => {});
+        }, delay);
+      } catch (e) {
+        hideDragBadge();
+        api.cleanupArchiveDrag(res.stagingDir).catch(() => {});
+        toast("无法开始系统拖拽：" + errMessage(e), "error");
+      }
+      return;
+    }
+    hideDragBadge();
+  } finally {
+    dragOutBusy = false;
   }
 }
 
@@ -3180,6 +3339,25 @@ async function initApp(): Promise<void> {
       openSettingsModalFlow("about");
     } else if (offView === "compress") {
       void openCompressDialogFlow([]);
+    } else if (offView === "compress-dropdown") {
+      void openCompressDialogFlow([]);
+      window.setTimeout(() => {
+        openFluentSelectById("cmp-format");
+      }, 450);
+    } else if (offView === "dragtest") {
+      window.setTimeout(() => {
+        const rows = Array.from(document.querySelectorAll<HTMLElement>("#list-rows .file-row"));
+        const dirRow = rows.find((r) => r.querySelector(".cell-type")?.textContent === "文件夹");
+        const fileRow = rows.find((r) => r.querySelector(".cell-type")?.textContent !== "文件夹");
+        const first = dirRow || rows[0];
+        const second = fileRow && fileRow !== first ? fileRow : rows.find((r) => r !== first);
+        if (!first) return;
+        // Pure synthetic DOM events (never touches OS cursor or focus)
+        first.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+        if (second) second.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0, ctrlKey: true }));
+        first.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 400, clientY: 300 }));
+        window.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, buttons: 1, clientX: 480, clientY: 360 }));
+      }, 1100);
     } else if (offView === "extract" && activeTab().kind === "archive") {
       void openExtractDialogFlow();
     }
