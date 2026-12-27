@@ -38,7 +38,6 @@ import type {
   ArchiveInfo,
   ArchiveSessionView,
   CompressRequest,
-  DragPrepareResult,
   DriveInfo,
   EntryInfo,
   ExtractRequest,
@@ -2084,6 +2083,13 @@ function registerTaskUi(id: string, title: string, phase: string): void {
   renderTaskCards();
 }
 
+const taskCardNodes = new Map<string, HTMLDivElement>();
+let taskCardsDelegated = false;
+
+function setText(el: HTMLElement, s: string): void {
+  if (el.textContent !== s) el.textContent = s;
+}
+
 function renderTaskCards(): void {
   const root = el("task-root");
   const items = Array.from(state.taskUi.values())
@@ -2091,72 +2097,133 @@ function renderTaskCards(): void {
     .sort((a, b) => a.startedAt - b.startedAt)
     .slice(-4);
 
-  root.innerHTML = items
-    .map((t) => {
-      const last = t.last;
-      const done = last?.done ?? false;
-      const success = last?.success ?? false;
-      const pct = done && success ? 100 : last ? last.percent : 0;
-      const indet = !done && (!last || last.total === 0);
-      const phaseName = t.phase === "extract" ? "正在解压" : t.phase === "compress" ? "正在压缩" : "正在测试";
-      const statusTitle = done
-        ? success
-          ? `${phaseName.replace("正在", "")}完成`
-          : last?.message === "操作已取消"
-            ? "已取消"
-            : "操作未完成"
-        : `${phaseName} · ${escapeHtml(t.title)}`;
+  if (!taskCardsDelegated) {
+    taskCardsDelegated = true;
+    root.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button");
+      if (!btn) return;
+      if (btn.dataset.taskCancel) {
+        api.cancelTask(btn.dataset.taskCancel);
+        btn.disabled = true;
+        btn.textContent = "正在取消…";
+      } else if (btn.dataset.taskDismiss) {
+        state.taskUi.delete(btn.dataset.taskDismiss);
+        renderTaskCards();
+      } else if (btn.dataset.taskOpen) {
+        const out = btn.dataset.out || "";
+        if (btn.dataset.phase === "extract") api.openSystem(out);
+        else api.revealPath(out);
+      }
+    });
+  }
 
-      const bytesInfo =
-        last && last.total > 0
-          ? `${formatBytes(last.processed)} / ${formatBytes(last.total)}`
-          : last
-            ? `已处理 ${formatBytes(last.processed)}`
-            : "准备中…";
-      const speedTxt = !done && last ? formatSpeed(last.speedBps) : "";
+  const keep = new Set(items.map((t) => t.id));
+  for (const [id, node] of taskCardNodes) {
+    if (!keep.has(id)) {
+      node.remove();
+      taskCardNodes.delete(id);
+    }
+  }
 
-      return `<div class="task-card">
+  items.forEach((t, idx) => {
+    let card = taskCardNodes.get(t.id);
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "task-card";
+      card.innerHTML = `
         <div class="task-top">
-          <div class="task-title" style="color:${done && !success ? "#c42b1c" : done ? "#2e9e5b" : "#1c1b1a"}">
-            ${done ? icon(success ? "checkCircle" : "alert", 16) : icon(t.phase === "compress" ? "package" : "extract", 16)}
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(done ? statusTitle : t.title)}</span>
-          </div>
-          <span class="task-pct">${!done ? Math.floor(pct) + "%" : ""}</span>
+          <div class="task-title"><span class="tc-icon" style="display:inline-flex;flex-shrink:0" data-tc="icon"></span><span data-tc="title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span></div>
+          <span class="task-pct" data-tc="pct"></span>
         </div>
-        <div class="task-bar ${indet ? "indeterminate" : ""}"><div style="width:${Math.min(100, pct).toFixed(1)}%;${done && success ? "background:#2e9e5b" : done && !success ? "background:#c42b1c" : ""}"></div></div>
-        <div class="task-meta"><span>${escapeHtml(done ? (success ? "已完成" : last?.message || "失败") : bytesInfo)}</span><span>${escapeHtml(speedTxt)}</span></div>
-        ${!done && last?.currentFile ? `<div class="task-file" title="${escapeHtml(last.currentFile)}">${escapeHtml(last.currentFile)}</div>` : ""}
-        <div class="task-actions">
-          ${!done ? `<button class="btn sm" data-task-cancel="${t.id}">取消</button>` : ""}
-          ${done && success && last?.outputPath ? `<button class="btn sm primary" data-task-open="${t.id}" data-out="${escapeHtml(last.outputPath)}" data-phase="${t.phase}">${t.phase === "extract" ? "打开文件夹" : "在资源管理器中显示"}</button>` : ""}
-          ${done ? `<button class="btn sm" data-task-dismiss="${t.id}">关闭</button>` : ""}
-        </div>
-      </div>`;
-    })
-    .join("");
+        <div class="task-bar" data-tc="bar"><div data-tc="fill"></div></div>
+        <div class="task-meta"><span data-tc="mleft"></span><span data-tc="mright"></span></div>
+        <div class="task-file" data-tc="file" style="display:none"></div>
+        <div class="task-actions" data-tc="actions"></div>`;
+      // Only animate once on creation, then pin animation to none so re-parenting never replays it
+      const createdCard: HTMLDivElement = card;
+      window.setTimeout(() => {
+        createdCard.style.animation = "none";
+      }, 250);
+      taskCardNodes.set(t.id, card);
+    }
 
-  root.querySelectorAll<HTMLButtonElement>("[data-task-cancel]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const id = b.dataset.taskCancel!;
-      api.cancelTask(id);
-      b.disabled = true;
-      b.textContent = "正在取消…";
-    });
-  });
-  root.querySelectorAll<HTMLButtonElement>("[data-task-dismiss]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const id = b.dataset.taskDismiss!;
-      state.taskUi.delete(id);
-      renderTaskCards();
-    });
-  });
-  root.querySelectorAll<HTMLButtonElement>("[data-task-open]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const out = b.dataset.out!;
-      const phase = b.dataset.phase!;
-      if (phase === "extract") api.openSystem(out);
-      else api.revealPath(out);
-    });
+    const cardEl: HTMLDivElement = card;
+    const last = t.last;
+    const done = last?.done ?? false;
+    const success = last?.success ?? false;
+    const pct = done && success ? 100 : last ? last.percent : 0;
+    const indet = !done && (!last || last.total === 0);
+    const phaseName = t.phase === "extract" ? "正在解压" : t.phase === "compress" ? "正在压缩" : "正在测试";
+
+    const q = <T extends HTMLElement = HTMLElement>(sel: string) => cardEl.querySelector<T>(sel)!;
+    const titleEl = q('[data-tc="title"]');
+    const iconEl = q('[data-tc="icon"]');
+    const pctEl = q('[data-tc="pct"]');
+    const barEl = q('[data-tc="bar"]');
+    const fillEl = q('[data-tc="fill"]');
+    const mLeft = q('[data-tc="mleft"]');
+    const mRight = q('[data-tc="mright"]');
+    const fileEl = q('[data-tc="file"]');
+    const actEl = q('[data-tc="actions"]');
+
+    const titleText = done
+      ? success
+        ? (t.phase === "extract" ? "解压完成" : t.phase === "compress" ? "压缩完成" : "测试完成")
+        : last?.message === "操作已取消"
+          ? "已取消"
+          : "操作未完成"
+      : t.title;
+    setText(titleEl, titleText);
+    titleEl.parentElement!.style.color = done && !success ? "#c42b1c" : done ? "#2e9e5b" : "#1c1b1a";
+
+    const iconKey = `${done}-${success}-${t.phase}`;
+    if (iconEl.dataset.k !== iconKey) {
+      iconEl.dataset.k = iconKey;
+      iconEl.innerHTML = done ? icon(success ? "checkCircle" : "alert", 16) : icon(t.phase === "compress" ? "package" : "extract", 16);
+    }
+
+    setText(pctEl, !done ? Math.floor(pct) + "%" : "");
+    barEl.classList.toggle("indeterminate", indet);
+    const wStr = `${Math.min(100, pct).toFixed(1)}%`;
+    if (fillEl.style.width !== wStr) fillEl.style.width = wStr;
+    const bgStr = done && success ? "rgb(46, 158, 91)" : done && !success ? "rgb(196, 43, 28)" : "";
+    if (fillEl.style.background !== bgStr) fillEl.style.background = bgStr;
+
+    const bytesInfo = last && last.total > 0
+      ? `${formatBytes(last.processed)} / ${formatBytes(last.total)}`
+      : last
+        ? `已处理 ${formatBytes(last.processed)}`
+        : "准备中…";
+    setText(mLeft, done ? (success ? "已完成" : last?.message || "失败") : bytesInfo);
+    setText(mRight, !done && last ? formatSpeed(last.speedBps) : "");
+
+    if (!done && last?.currentFile) {
+      fileEl.style.display = "";
+      setText(fileEl, last.currentFile);
+      if (fileEl.title !== last.currentFile) fileEl.title = last.currentFile;
+    } else {
+      fileEl.style.display = "none";
+      setText(fileEl, "");
+    }
+
+    const sig = !done
+      ? "run"
+      : done && success
+        ? `ok:${last?.outputPath || ""}:${t.phase}`
+        : "err";
+    if (actEl.dataset.sig !== sig) {
+      actEl.dataset.sig = sig;
+      actEl.innerHTML =
+        (sig === "run" ? `<button class="btn sm" data-task-cancel="${escapeHtml(t.id)}">取消</button>` : "") +
+        (sig.startsWith("ok:") && last?.outputPath
+          ? `<button class="btn sm primary" data-task-open="${escapeHtml(t.id)}" data-out="${escapeHtml(last.outputPath)}" data-phase="${escapeHtml(t.phase)}">${t.phase === "extract" ? "打开文件夹" : "在资源管理器中显示"}</button>`
+          : "") +
+        (done ? `<button class="btn sm" data-task-dismiss="${escapeHtml(t.id)}">关闭</button>` : "");
+    }
+
+    if (root.children[idx] !== card) {
+      root.insertBefore(card, root.children[idx] || null);
+    }
   });
 
   updateStatusTaskBar(items);
@@ -2733,6 +2800,7 @@ function wireEvents(): void {
       sessionId: t.sessionId,
       archiveLabel: t.archiveInfo?.fileName || baseName(t.archivePath || "压缩包"),
       password: t.password || null,
+      encrypted: !!t.archiveInfo?.encrypted,
       triggered: false,
     };
   });
@@ -2748,7 +2816,7 @@ function wireEvents(): void {
     suppressClickUntil = Date.now() + 600;
     const copy = { ...pd };
     pendingArchiveDrag = null;
-    void runArchiveDragOut(copy.entryPaths, copy.sessionId, copy.password, copy.archiveLabel);
+    void runArchiveDragOut(copy.entryPaths, copy.sessionId, copy.password, copy.archiveLabel, copy.encrypted);
   });
   window.addEventListener("mouseup", () => {
     pendingArchiveDrag = null;
@@ -2980,7 +3048,7 @@ function setupTauriEvents(): void {
     } else {
       state.taskUi.set(p.taskId, {
         id: p.taskId,
-        title: p.phase === "extract" ? "解压任务" : p.phase === "compress" ? "压缩任务" : "完整性测试",
+        title: p.phase === "extract" ? (p.taskId.startsWith("drag-out") ? "拖出解压任务" : "解压任务") : p.phase === "compress" ? "压缩任务" : "完整性测试",
         phase: p.phase,
         last: p,
         startedAt: Date.now(),
@@ -3052,6 +3120,7 @@ interface PendingArchiveDrag {
   sessionId: string;
   archiveLabel: string;
   password: string | null;
+  encrypted: boolean;
   triggered: boolean;
 }
 
@@ -3088,69 +3157,41 @@ async function runArchiveDragOut(
   sessionId: string,
   initialPwd: string | null,
   archiveLabel: string,
+  encrypted: boolean,
 ): Promise<void> {
   if (dragOutBusy) {
-    toast("已有一批文件正在准备拖出，请稍候", "info");
+    toast("已有一批文件正在拖出，请稍候", "info");
     return;
   }
   dragOutBusy = true;
-  let pwd = initialPwd;
   try {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      showDragBadge(`正在准备拖出 ${entryPaths.length} 项…（首次拖出需先释放到临时目录）`);
-      let res: DragPrepareResult;
-      try {
-        res = await api.prepareArchiveDrag(sessionId, entryPaths, pwd, genTaskId("drag"));
-      } catch (e) {
-        const code = errCode(e);
-        const pwdRelated =
-          code === "PASSWORD_REQUIRED" ||
-          code === "BAD_PASSWORD" ||
-          code === "BAD_PASSWORD_OR_CORRUPT" ||
-          code === "CHECKSUM_MISMATCH" ||
-          code === "CHECKSUM_OR_PASSWORD";
-        if (pwdRelated) {
-          hideDragBadge();
-          const entered = await askPassword(archiveLabel, pwd ? "密码错误，请重新输入" : "压缩包已加密，请输入密码以拖出文件");
-          if (!entered) return;
-          pwd = entered;
-          continue;
-        }
-        hideDragBadge();
-        toast("拖出失败：" + errMessage(e), "error");
-        return;
-      }
-
-      if (!res.items || res.items.length === 0) {
-        hideDragBadge();
-        toast("选中项为空，没有可拖出的文件", "info");
-        return;
-      }
-
-      // Offscreen mode: verify staging extraction & UI wiring without ever invoking OS DoDragDrop.
-      if (isOffscreenMode) {
-        document.body.dataset.dragStagingDir = res.stagingDir;
-        showDragBadge(`拖出就绪（离屏验证）：已提取 ${res.items.length} 项到暂存区`, true);
-        return;
-      }
-
-      showDragBadge(`正在拖拽 ${res.items.length} 项到目标文件夹…（Esc 取消）`);
-      try {
-        const outcome = await api.startDragFiles(res.items);
-        hideDragBadge();
-        // Explorer may copy asynchronously via CopyEngine; delay cleanup on successful drop.
-        const delay = outcome === "Dropped" ? 45_000 : 2_000;
-        window.setTimeout(() => {
-          api.cleanupArchiveDrag(res.stagingDir).catch(() => {});
-        }, delay);
-      } catch (e) {
-        hideDragBadge();
-        api.cleanupArchiveDrag(res.stagingDir).catch(() => {});
-        toast("无法开始系统拖拽：" + errMessage(e), "error");
-      }
-      return;
+    let pwd = initialPwd;
+    if (encrypted && !pwd) {
+      const entered = await askPassword(archiveLabel, "压缩包已加密，请输入密码后再拖出文件");
+      if (!entered) return;
+      pwd = entered;
     }
+    const res = await api.startArchiveDragOut({
+      sessionId,
+      selectedPaths: entryPaths,
+      password: pwd,
+      taskId: genTaskId("drag-out"),
+    });
+
+    if (isOffscreenMode && res.startsWith("OffscreenStaged:")) {
+      const stagingDir = res.slice("OffscreenStaged:".length);
+      document.body.dataset.dragStagingDir = stagingDir;
+      showDragBadge(`拖出就绪（离屏验证）：后台解压完成并已提交暂存`, true);
+      window.setTimeout(() => {
+        const b = document.getElementById("drag-out-status");
+        if (b) b.classList.add("hidden");
+      }, 8000);
+    }
+    // Normal mode: real extraction progress card (bottom-right) and bottom status bar progress bar
+    // update live via task-progress events; cancel button cancels both worker and pending drop.
+  } catch (e) {
     hideDragBadge();
+    toast("拖出失败：" + errMessage(e), "error");
   } finally {
     dragOutBusy = false;
   }

@@ -9,7 +9,6 @@ import type {
   ContextMenuOptions,
   ContextMenuStatus,
   DirListing,
-  DragPrepareResult,
   DriveInfo,
   ExtractRequest,
   ExtractResult,
@@ -117,12 +116,8 @@ export const api = {
   applyContextMenu: (options: ContextMenuOptions) =>
     invoke<ContextMenuStatus>("apply_context_menu", { options }),
 
-  prepareArchiveDrag: (sessionId: string, selectedPaths: string[], password: string | null, taskId: string) =>
-    invoke<DragPrepareResult>("prepare_archive_drag", { sessionId, selectedPaths, password, taskId }),
-  cleanupArchiveDrag: (stagingDir: string) =>
-    invoke<boolean>("cleanup_archive_drag", { stagingDir }),
-  /** Starts native OS drag with real file-icon preview via our own OLE DoDragDrop implementation. */
-  startDragFiles: (items: string[]) => invoke<string>("start_native_drag", { items }),
+  startArchiveDragOut: (req: { sessionId: string; selectedPaths: string[]; password: string | null; taskId: string }) =>
+    invoke<string>("start_archive_drag_out", { req }),
   confirmDefaultViaOpenAs: (exts: string[]) =>
     invoke<AssociationStatus[]>("confirm_defaults_via_openas", { exts }),
 };

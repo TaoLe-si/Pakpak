@@ -1732,14 +1732,14 @@ fn single_codec_for_id(id: &str) -> Option<CodecKind> {
     }
 }
 
-/// Extracts selected archive entries (files and/or folders) into a staging directory for
-/// OS drag-out (`CF_HDROP`), returning the exact on-disk top-level paths to hand to `DoDragDrop`.
-pub fn extract_for_drag(
+/// Extracts selected archive entries into a staging directory for OS drag-out using an external reporter.
+pub fn extract_for_drag_with_reporter(
     store: &SessionStore,
     session_id: &str,
     selected_paths: &[String],
     password: Option<String>,
     staging_dir: &Path,
+    rep: std::sync::Arc<ProgressReporter>,
 ) -> AppResult<Vec<PathBuf>> {
     let mut uniq: Vec<String> = Vec::new();
     for p in selected_paths {
@@ -1751,7 +1751,6 @@ pub fn extract_for_drag(
             uniq.push(clean);
         }
     }
-    // Drop children already covered by a selected parent folder
     let uniq_snapshot = uniq.clone();
     uniq.retain(|p| !uniq_snapshot.iter().any(|other| other != p && p.starts_with(&format!("{other}/"))));
     if uniq.is_empty() {
@@ -1764,13 +1763,7 @@ pub fn extract_for_drag(
         overwrite_mode: "overwrite".into(),
         ..AppSettings::default()
     };
-    let task_id = format!("drag-{}", chrono::Local::now().timestamp_millis());
-    let rep = std::sync::Arc::new(ProgressReporter::for_test(
-        &task_id,
-        "extract",
-        0,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    ));
+    let task_id = rep.task_id.clone();
     let req = ExtractRequest {
         session_id: session_id.to_string(),
         dest_dir: staging_dir.to_string_lossy().to_string(),
@@ -1807,6 +1800,22 @@ pub fn extract_for_drag(
     items.retain(|p| !items_snapshot.iter().any(|other| other != p && p.starts_with(other)));
     items.sort();
     Ok(items)
+}
+
+pub fn extract_for_drag(
+    store: &SessionStore,
+    session_id: &str,
+    selected_paths: &[String],
+    password: Option<String>,
+    staging_dir: &Path,
+) -> AppResult<Vec<PathBuf>> {
+    let rep = std::sync::Arc::new(ProgressReporter::for_test(
+        &format!("drag-{}", chrono::Local::now().timestamp_millis()),
+        "extract",
+        0,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    extract_for_drag_with_reporter(store, session_id, selected_paths, password, staging_dir, rep)
 }
 
 pub fn human_bytes(n: u64) -> String {

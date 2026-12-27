@@ -280,11 +280,13 @@ pub struct ContextMenuStatus {
     pub is_windows_11: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DragPrepareResult {
-    pub staging_dir: String,
-    pub items: Vec<String>,
+pub struct ArchiveDragOutRequest {
+    pub session_id: String,
+    pub selected_paths: Vec<String>,
+    pub password: Option<String>,
+    pub task_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

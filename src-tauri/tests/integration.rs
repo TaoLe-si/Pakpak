@@ -707,29 +707,50 @@ fn archive_drag_out_extracts_selected_files_and_folders_without_duplicates() {
 
 #[cfg(windows)]
 #[test]
-fn drag_preview_bitmap_is_accepted_by_idragsourcehelper_without_running_dodragdrop() {
+fn deferred_cfhdrop_dataobject_delivers_staged_files_and_folders() {
     let tmp = tempfile::tempdir().unwrap();
-    let f1 = tmp.path().join("first_doc.txt");
-    let f2 = tmp.path().join("second_doc.txt");
-    std::fs::write(&f1, b"Pakpak drag image test one").unwrap();
-    std::fs::write(&f2, b"Pakpak drag image test two").unwrap();
+    let f1 = tmp.path().join("a_test.txt");
+    let d1 = tmp.path().join("docs_dir");
+    std::fs::create_dir_all(&d1).unwrap();
+    std::fs::write(&f1, b"hello drag").unwrap();
+    std::fs::write(d1.join("inner.txt"), b"inner").unwrap();
 
-    let paths = vec![f1.to_string_lossy().to_string(), f2.to_string_lossy().to_string()];
-    // Pure preview composition check
-    let layer = pakpak_lib::dragout::BgraImage {
-        w: 8, h: 8, data: vec![128u8; 8 * 8 * 4],
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shared = pakpak_lib::dragout::new_drag_stage_shared(cancel);
+    let items = vec![d1.clone(), f1.clone()];
+    pakpak_lib::dragout::complete_drag_stage(&shared, Some(items.clone()));
+
+    // Verify shared-state wait returns items immediately (no DoDragDrop, zero UI/cursor impact)
+    let waited = pakpak_lib::dragout::wait_for_stage_items(&shared, 1000).expect("completed stage must yield items");
+    assert_eq!(waited.len(), 2);
+
+    // Build real IDataObject from deferred object and read back CF_HDROP via DragQueryFileW helper
+    let dobj = pakpak_lib::dragout::create_deferred_data_object(shared).expect("create deferred data object");
+    let fmt = windows::Win32::System::Com::FORMATETC {
+        cfFormat: 15, // CF_HDROP
+        ptd: std::ptr::null_mut(),
+        dwAspect: 1, // DVASPECT_CONTENT
+        lindex: -1,
+        tymed: 1, // TYMED_HGLOBAL
     };
-    // Ensure alpha byte = 255 for opaque test pixels
-    let mut layer = layer;
-    for px in layer.data.chunks_exact_mut(4) { px[3] = 255; }
-    let preview = pakpak_lib::dragout::compose_drag_preview(&[layer], 2);
-    assert!(preview.data.chunks_exact(4).filter(|p| p[3] > 0).count() > 500);
-
-    // Real shell IDataObject + IDragSourceHelper::InitializeFromBitmap check (never calls DoDragDrop)
-    let (ok_init, ok_dib, non_transparent) = pakpak_lib::dragout::test_initialize_drag_image(&paths);
-    assert!(ok_dib, "DIB section creation failed");
-    assert!(non_transparent > 1000, "preview bitmap should have plenty of opaque pixels, got {non_transparent}");
-    assert!(ok_init, "IDragSourceHelper::InitializeFromBitmap must succeed with our 32bpp DIB preview so cursor shows icon stack");
+    use windows::Win32::System::Com::IDataObject as _;
+    let medium = unsafe { dobj.GetData(&fmt) }.expect("GetData(CF_HDROP) must return valid medium after stage complete");
+    assert_eq!(medium.tymed, 1);
+    let hg = unsafe { medium.u.hGlobal };
+    let hd = windows::Win32::UI::Shell::HDROP(hg.0 as isize);
+    let cnt = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hd, 0xFFFF_FFFF, None) };
+    assert_eq!(cnt, 2, "CF_HDROP must contain exactly 2 top-level staged paths");
+    let mut got_paths = Vec::new();
+    for i in 0..cnt {
+        let mut buf = [0u16; 1024];
+        let n = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hd, i, Some(buf.as_mut_slice())) };
+        got_paths.push(String::from_utf16_lossy(&buf[..n as usize]));
+    }
+    let expect_a = f1.to_string_lossy().to_string();
+    let expect_b = d1.to_string_lossy().to_string();
+    assert!(got_paths.iter().any(|p| p.eq_ignore_ascii_case(&expect_a)), "got {got_paths:?} missing {expect_a}");
+    assert!(got_paths.iter().any(|p| p.eq_ignore_ascii_case(&expect_b)), "got {got_paths:?} missing {expect_b}");
+    unsafe { let _ = windows::Win32::Foundation::GlobalFree(hg); }
 }
 
 #[cfg(windows)]

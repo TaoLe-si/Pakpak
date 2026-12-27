@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use types::{
     AppSettings, ArchiveSessionView, AssociationStatus, CompressRequest, CompressResult,
-    ContextMenuOptions, ContextMenuStatus, DirListing, DriveInfo, ExtractRequest, ExtractResult,
+    ArchiveDragOutRequest, ContextMenuOptions, ContextMenuStatus, DirListing, DriveInfo, ExtractRequest, ExtractResult,
     FormatInfo, PendingAction, PreviewResult,
 };
 use util::{ProgressReporter, TaskRegistry};
@@ -580,26 +580,6 @@ async fn set_open_with_association(exts: Vec<String>, enabled: bool) -> AppResul
     spawn_heavy(move || win_assoc::set_open_with_association(&exts, enabled)).await
 }
 
-#[tauri::command]
-async fn start_native_drag(app: AppHandle, items: Vec<String>) -> AppResult<String> {
-    let hwnd_main = app
-        .get_webview_window("main")
-        .and_then(|w| w.hwnd().ok())
-        .map(|h| h.0 as isize)
-        .unwrap_or(0);
-    spawn_heavy(move || {
-        let (tx, rx) = std::sync::mpsc::channel::<AppResult<String>>();
-        app.run_on_main_thread(move || {
-            let r = dragout::run_ole_drag_with_preview(hwnd_main, &items);
-            let _ = tx.send(r);
-        })
-        .map_err(|e| ApiError::new("DRAG_MAIN_THREAD", e.to_string()))?;
-        rx.recv()
-            .map_err(|_| ApiError::new("DRAG_CHANNEL", "拖拽消息通道关闭"))?
-    })
-    .await
-}
-
 /// Generates a small valid sample archive/file for `openas` dialog so if Explorer opens it once after
 /// user checks "始终使用", Pakpak can open it cleanly instead of erroring on corrupt bytes.
 fn make_openas_sample(ext: &str) -> AppResult<PathBuf> {
@@ -664,7 +644,7 @@ fn make_openas_sample(ext: &str) -> AppResult<PathBuf> {
     if !compressed_ok {
         // Fallback: valid empty ZIP for zip containers, otherwise small binary file
         if matches!(clean_ext.as_str(), ".zip" | ".zipx" | ".jar" | ".apk" | ".epub" | ".xpi") {
-            std::fs::write(&dest, b"PK                    ")?;
+            std::fs::write(&dest, b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")?;
         } else {
             std::fs::write(&dest, &content)?;
         }
@@ -780,53 +760,104 @@ fn cleanup_stale_drag_staging() {
     }
 }
 
+
 #[tauri::command]
-async fn prepare_archive_drag(
-    session_id: String,
-    selected_paths: Vec<String>,
-    password: Option<String>,
+async fn start_archive_drag_out(
+    req: ArchiveDragOutRequest,
+    app: AppHandle,
     sessions: State<'_, Arc<SessionStore>>,
-) -> AppResult<types::DragPrepareResult> {
+    tasks: State<'_, Arc<TaskRegistry>>,
+    off: State<'_, Arc<OffscreenStateHolder>>,
+) -> AppResult<String> {
     let ss = sessions.inner().clone();
+    let ts = tasks.inner().clone();
+    let is_offscreen = off.0.enabled;
+
     spawn_heavy(move || {
+        let session = ss.get(&req.session_id)?;
+        let mut uniq: Vec<String> = Vec::new();
+        for p in &req.selected_paths {
+            let c = p.replace('\\', "/").trim_matches('/').to_string();
+            if !c.is_empty() && !uniq.iter().any(|u| u == &c) {
+                uniq.push(c);
+            }
+        }
+        let snap = uniq.clone();
+        uniq.retain(|p| !snap.iter().any(|o| o != p && p.starts_with(&format!("{o}/"))));
+        if uniq.is_empty() {
+            return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的项目"));
+        }
+
         let root = drag_staging_root();
         std::fs::create_dir_all(&root)?;
         let staging = root.join(format!("drag-{}-{}", chrono::Local::now().timestamp_millis(), std::process::id()));
         std::fs::create_dir_all(&staging)?;
-        let items = match engine::extract_for_drag(&ss, &session_id, &selected_paths, password, &staging) {
-            Ok(v) if !v.is_empty() => v,
-            Ok(_) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(ApiError::new("EMPTY_DRAG", "未提取到可拖出的文件或文件夹"));
+
+        let cancel_flag = ts.begin(&req.task_id);
+        let est_total: u64 = session
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && crate::formats::entry_selected(&e.path, &uniq))
+            .map(|e| e.size)
+            .sum();
+
+        if is_offscreen {
+            let rep = Arc::new(ProgressReporter::new(app, req.task_id.clone(), "extract", est_total.max(1), cancel_flag));
+            let r = engine::extract_for_drag_with_reporter(&ss, &req.session_id, &uniq, req.password.clone(), &staging, rep);
+            ts.end(&req.task_id);
+            return match r {
+                Ok(_) => Ok(format!("OffscreenStaged:{}", staging.to_string_lossy())),
+                Err(e) => Err(e),
+            };
+        }
+
+        let shared = dragout::new_drag_stage_shared(cancel_flag.clone());
+        let staging_w = staging.clone();
+        let ss_w = ss.clone();
+        let uniq_w = uniq.clone();
+        let pwd_w = req.password.clone();
+        let task_id_w = req.task_id.clone();
+        let app_w = app.clone();
+        let ts_w = ts.clone();
+        let cancel_w = cancel_flag.clone();
+        let shared_w = shared.clone();
+
+        let worker = std::thread::spawn(move || {
+            let rep = Arc::new(ProgressReporter::new(app_w, task_id_w.clone(), "extract", est_total.max(1), cancel_w));
+            let r = engine::extract_for_drag_with_reporter(&ss_w, &req.session_id, &uniq_w, pwd_w, &staging_w, rep);
+            ts_w.end(&task_id_w);
+            match r {
+                Ok(items) => dragout::complete_drag_stage(&shared_w, Some(items)),
+                Err(_) => dragout::complete_drag_stage(&shared_w, None),
             }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&staging);
-                return Err(e);
-            }
-        };
-        Ok(types::DragPrepareResult {
-            staging_dir: staging.to_string_lossy().to_string(),
-            items: items.into_iter().map(|p| p.to_string_lossy().to_string()).collect(),
-        })
+        });
+
+        let shared_ole = shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<AppResult<String>>();
+        let ole_thread = std::thread::spawn(move || {
+            let r = dragout::run_deferred_ole_drag_on_this_thread(shared_ole);
+            let _ = tx.send(r);
+        });
+
+        let ole_res = rx.recv().unwrap_or_else(|_| Err(ApiError::new("DRAG_THREAD_FAIL", "拖拽线程异常退出")));
+        let _ = ole_thread.join();
+
+        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        dragout::abort_drag_stage(&shared);
+        let _ = worker.join();
+        ts.end(&req.task_id);
+
+        let dropped = matches!(&ole_res, Ok(s) if s == "Dropped");
+        let delay_s = if dropped { 45 } else { 5 };
+        let staging_clean = staging.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(delay_s));
+            let _ = std::fs::remove_dir_all(&staging_clean);
+        });
+
+        ole_res
     })
     .await
-}
-
-#[tauri::command]
-fn cleanup_archive_drag(staging_dir: String) -> AppResult<bool> {
-    let root = drag_staging_root();
-    let target = PathBuf::from(&staging_dir);
-    if let (Ok(pr), Ok(tr)) = (root.canonicalize(), target.canonicalize()) {
-        let name_ok = tr
-            .file_name()
-            .map(|n| n.to_string_lossy().starts_with("drag-"))
-            .unwrap_or(false);
-        if tr.parent() == Some(pr.as_path()) && name_ok {
-            std::fs::remove_dir_all(&tr)?;
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -975,9 +1006,7 @@ pub fn run() {
             open_windows_default_apps,
             get_context_menu_status,
             apply_context_menu,
-            prepare_archive_drag,
-            cleanup_archive_drag,
-            start_native_drag,
+            start_archive_drag_out,
             confirm_defaults_via_openas,
         ]);
 

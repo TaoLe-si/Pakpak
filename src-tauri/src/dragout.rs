@@ -1,202 +1,161 @@
-//! Pure-Rust native drag-out (`DoDragDrop`) with a real file-icon stack drag image that follows
-//! the cursor, plus `ShellExecuteEx` `openas` verb launcher for Windows system association dialog.
+//! Native drag-out (`DoDragDrop`) with deferred `CF_HDROP` delivery and system cursor feedback.
 //!
-//! Why custom instead of `tauri-plugin-drag`: that plugin builds drag bitmaps with GDI `CreateBitmap`
-//! (device-dependent, loses alpha channel) and ignores `IDragSourceHelper::InitializeFromBitmap`
-//! errors (`let _ =`), which results in NO drag image following the cursor. Here we build a true
-//! 32-bit premultiplied BGRA DIB section (`CreateDIBSection`) with real shell file icons and a count
-//! badge, call `InitializeFromBitmap` with explicit result checking, and fall back safely.
+//! - `DoDragDrop` starts IMMEDIATELY on a dedicated OLE STA thread at drag threshold. Because OLE
+//!   tracks the mouse button from the start, releasing early never triggers a bogus instant drop.
+//! - A background worker extracts selected entries to a private staging dir while emitting real
+//!   `task-progress` events (task card + bottom status bar progress bar update live).
+//! - `DragOutDataObject` serves `CF_HDROP`: when Explorer drops on a target and calls `GetData`,
+//!   it waits on a Condvar for staging extraction (or aborts immediately if cancelled).
+//! - No custom bitmap drag images are drawn — `GiveFeedback` switches the pointer itself to the
+//!   system copy pointer (`OCR_COPY` = 32651, arrow with `+`), restoring arrow on end.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BgraImage {
-    pub w: u32,
-    pub h: u32,
-    pub data: Vec<u8>, // premultiplied BGRA, length = w*h*4
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct StageInner {
+    pub finished: bool,
+    pub success: bool,
+    pub items: Vec<PathBuf>,
 }
 
-/// Pure-Rust alpha-over blend for premultiplied BGRA pixels.
-fn blend_px(dst: &mut [u8], sb: u8, sg: u8, sr: u8, sa: u8) {
-    if sa == 0 {
-        return;
-    }
-    if sa == 255 {
-        dst[0] = sb;
-        dst[1] = sg;
-        dst[2] = sr;
-        dst[3] = 255;
-        return;
-    }
-    let inv = 255u32 - sa as u32;
-    let a = sa as u32;
-    dst[0] = (sb as u32 + (dst[0] as u32 * inv + 127) / 255).min(255) as u8;
-    dst[1] = (sg as u32 + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
-    dst[2] = (sr as u32 + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
-    dst[3] = (a + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
+pub struct DragStageShared {
+    pub mu: Mutex<StageInner>,
+    pub cv: Condvar,
+    pub cancel: Arc<AtomicBool>,
 }
 
-fn overlay_scaled(dst: &mut BgraImage, src: &BgraImage, dx: i32, dy: i32, dw: i32, dh: i32) {
-    if dw <= 0 || dh <= 0 || src.w == 0 || src.h == 0 {
-        return;
-    }
-    for y in 0..dh {
-        let py = dy + y;
-        if py < 0 || py >= dst.h as i32 {
-            continue;
-        }
-        let sy = (y as u32 * src.h / dw as u32).min(src.h - 1);
-        for x in 0..dw {
-            let px = dx + x;
-            if px < 0 || px >= dst.w as i32 {
-                continue;
-            }
-            let sx = (x as u32 * src.w / dw as u32).min(src.w - 1);
-            let si = ((sy * src.w + sx) * 4) as usize;
-            let di = ((py as u32 * dst.w + px as u32) * 4) as usize;
-            blend_px(&mut dst.data[di..di + 4], src.data[si], src.data[si + 1], src.data[si + 2], src.data[si + 3]);
-        }
-    }
+pub fn new_drag_stage_shared(cancel: Arc<AtomicBool>) -> Arc<DragStageShared> {
+    Arc::new(DragStageShared {
+        mu: Mutex::new(StageInner { finished: false, success: false, items: Vec::new() }),
+        cv: Condvar::new(),
+        cancel,
+    })
 }
 
-// 5x7 bitmap glyphs for digits 0-9 (each row's lower 5 bits: bit4 = leftmost pixel)
-const DIGITS: [[u8; 7]; 10] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
-    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
-    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
-    [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110], // 6
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
-];
-
-fn draw_digit(dst: &mut BgraImage, ch: u8, x0: i32, y0: i32, scale: i32) {
-    if !(b'0'..=b'9').contains(&ch) {
-        return;
-    }
-    let g = DIGITS[(ch - b'0') as usize];
-    for (ry, row_bits) in g.iter().enumerate() {
-        for col in 0..5 {
-            if (row_bits >> (4 - col)) & 1 == 0 {
-                continue;
-            }
-            for sy in 0..scale {
-                for sx in 0..scale {
-                    let px = x0 + col * scale + sx;
-                    let py = y0 + ry as i32 * scale + sy;
-                    if px >= 0 && py >= 0 && (px as u32) < dst.w && (py as u32) < dst.h {
-                        let di = ((py as u32 * dst.w + px as u32) * 4) as usize;
-                        dst.data[di..di + 4].copy_from_slice(&[255, 255, 255, 255]);
-                    }
+pub fn complete_drag_stage(shared: &DragStageShared, ok_items: Option<Vec<PathBuf>>) {
+    if let Ok(mut g) = shared.mu.lock() {
+        if !g.finished {
+            match ok_items {
+                Some(items) if !items.is_empty() => {
+                    g.items = items;
+                    g.success = true;
+                }
+                _ => {
+                    g.success = false;
                 }
             }
+            g.finished = true;
         }
+        shared.cv.notify_all();
     }
 }
 
-/// Composes a file-icon stack with a Pakpak terracotta count badge (pure pixel math, testable anywhere).
-pub fn compose_drag_preview(layers: &[BgraImage], count: usize) -> BgraImage {
-    let (w, h) = (136u32, 126u32);
-    let mut out = BgraImage { w, h, data: vec![0u8; (w * h * 4) as usize] };
+pub fn abort_drag_stage(shared: &DragStageShared) {
+    if let Ok(mut g) = shared.mu.lock() {
+        if !g.finished {
+            g.success = false;
+            g.finished = true;
+        }
+        shared.cv.notify_all();
+    }
+}
 
-    // Fallback generic folder card if icons failed to rasterize
-    if layers.is_empty() {
-        let mut fallback = BgraImage { w: 60, h: 48, data: vec![0u8; 60 * 48 * 4] };
-        for y in 4..44 {
-            for x in 2..56 {
-                let i = ((y * 60 + x) * 4) as usize;
-                fallback.data[i..i + 4].copy_from_slice(&[58, 128, 224, 255]); // warm amber folder (BGR)
+/// Pure-Rust wait (cross-platform, testable without COM or UI). Returns Some(items) only if
+/// extraction completed successfully and was not cancelled.
+pub fn wait_for_stage_items(shared: &DragStageShared, timeout_ms: u64) -> Option<Vec<PathBuf>> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut g = shared.mu.lock().ok()?;
+    loop {
+        if g.finished {
+            if g.success && !g.items.is_empty() {
+                return Some(g.items.clone());
             }
+            return None;
         }
-        overlay_scaled(&mut out, &fallback, 20, 24, 76, 60);
+        if shared.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let remaining = (deadline - now).min(Duration::from_millis(150));
+        let (guard, _) = shared.cv.wait_timeout(g, remaining).ok()?;
+        g = guard;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn stage_wait_blocks_until_worker_finishes_then_returns_items() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shared = new_drag_stage_shared(cancel);
+        let s2 = shared.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            complete_drag_stage(&s2, Some(vec![PathBuf::from("C:/tmp/a.txt"), PathBuf::from("C:/tmp/docs")]));
+        });
+        let got = wait_for_stage_items(&shared, 3000).expect("should return staged items");
+        assert_eq!(got.len(), 2);
+        h.join().unwrap();
     }
 
-    // Draw bottom layer(s) first, top layer last (offset stack like Explorer)
-    let bottom = layers.iter().rev().skip(1).next();
-    if let Some(b) = bottom {
-        overlay_scaled(&mut out, b, 8, 12, 68, 68);
-    }
-    if let Some(top) = layers.first() {
-        overlay_scaled(&mut out, top, 26, 22, 72, 72);
-    }
+    #[test]
+    fn stage_wait_aborts_immediately_on_cancel_or_failure() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let shared = new_drag_stage_shared(cancel);
+        let t0 = Instant::now();
+        assert!(wait_for_stage_items(&shared, 30_000).is_none());
+        assert!(t0.elapsed().as_millis() < 1000, "cancel must not block waiter");
 
-    // Count badge bottom-right when dragging multiple items
-    if count > 1 {
-        let cx: i32 = 108;
-        let cy: i32 = 102;
-        let r_outer: i32 = 23;
-        let r_inner: i32 = 20;
-        for y in (cy - r_outer)..=(cy + r_outer) {
-            for x in (cx - r_outer)..=(cx + r_outer) {
-                if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
-                    continue;
-                }
-                let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-                let di = ((y as u32 * w + x as u32) * 4) as usize;
-                if d2 <= r_outer * r_outer && d2 > r_inner * r_inner {
-                    out.data[di..di + 4].copy_from_slice(&[255, 255, 255, 255]);
-                } else if d2 <= r_inner * r_inner {
-                    // #b55d44 -> B=68, G=93, R=181
-                    out.data[di..di + 4].copy_from_slice(&[68, 93, 181, 255]);
-                }
-            }
-        }
-        // Draw count (1..=99, else "99")
-        let label = if count >= 99 { "99".to_string() } else { count.to_string() };
-        let total_w = (label.len() as i32 * 5 + (label.len() as i32 - 1) * 2) * 2; // glyph 5px + gap 1px, scale 2
-        let start_x = cx - total_w / 2;
-        let start_y = cy - 7; // 7 rows * scale 2 / 2
-        for (idx, ch) in label.bytes().enumerate() {
-            draw_digit(&mut out, ch, start_x + idx as i32 * 14, start_y, 2);
-        }
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let shared2 = new_drag_stage_shared(cancel2);
+        complete_drag_stage(&shared2, None);
+        assert!(wait_for_stage_items(&shared2, 1000).is_none());
     }
-
-    // Safety: enforce premultiplied invariant
-    for px in out.data.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else {
-            px[0] = px[0].min(a);
-            px[1] = px[1].min(a);
-            px[2] = px[2].min(a);
-        }
-    }
-    out
 }
 
 #[cfg(windows)]
-mod imp {
-    use super::{compose_drag_preview, BgraImage};
+mod win {
+    use super::{wait_for_stage_items, DragStageShared};
     use crate::errors::{ApiError, AppResult};
-    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use windows::core::*;
-    use windows::Win32::Foundation::*;
-    use windows::Win32::Graphics::Gdi::{
-        BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        GdiFlush, SelectObject, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    use windows::Win32::Foundation::{
+        BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DV_E_FORMATETC, E_NOTIMPL, GlobalFree, HGLOBAL,
+        HINSTANCE, OLE_E_ADVISENOTSUPPORTED, S_OK,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER, IDataObject};
+    use windows::Win32::System::Com::{
+        IDataObject, IDataObject_Impl, IAdviseSink, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
+        FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL, DVASPECT_CONTENT,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::{
-        DoDragDrop, OleInitialize, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY,
+        DoDragDrop, OleInitialize, OleUninitialize, IDropSource, IDropSource_Impl, CF_HDROP,
+        DROPEFFECT, DROPEFFECT_COPY,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Shell::{
-        BHID_DataObject, CLSID_DragDropHelper, IDragSourceHelper, ILCreateFromPathW,
-        SHCreateShellItemArrayFromIDLists, SHDRAGIMAGE, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON,
-        SHGFI_LARGEICON,
+        DragQueryFileW, HDROP, ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_INVOKEIDLIST,
+        SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject, DROPFILES,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, DrawIconEx, DI_NORMAL, HICON,
-    };
-    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{
-        ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOCLOSEPROCESS,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::SW_NORMAL;
+    use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, SW_NORMAL};
+
+    // Standard system OLE copy cursor resource (OCR_COPY = 32651, arrow with "+" badge)
+    const IDC_COPY_PTR: PCWSTR = PCWSTR(32651usize as *const u16);
+    const S_FALSE_HRESULT: HRESULT = HRESULT(1);
+    const E_FAIL_HRESULT: HRESULT = HRESULT(-2147467259i32);
+
+    fn hr_err(hr: HRESULT) -> windows::core::Error {
+        windows::core::Error::new(hr, HSTRING::new())
+    }
 
     fn wide_null(s: &str) -> Vec<u16> {
         let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -204,106 +163,20 @@ mod imp {
         v
     }
 
-    fn strip_verbatim(p: &str) -> String {
-        p.strip_prefix(r"\\?\").unwrap_or(p).to_string()
+    fn clean_path_str(p: &std::path::Path) -> String {
+        let s = p.to_string_lossy().to_string();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
     }
 
-    /// Rasterizes a shell HICON into a transparent-backed 32bpp premultiplied BGRA image.
-    unsafe fn hicon_to_bgra(hicon: HICON, size: i32) -> Option<BgraImage> {
-        if hicon.0 == 0 {
-            return None;
-        }
-        let hdc: HDC = CreateCompatibleDC(HDC::default()); if hdc.0 == 0 { return None; }
-        let mut bmi: BITMAPINFO = std::mem::zeroed();
-        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        bmi.bmiHeader.biWidth = size;
-        bmi.bmiHeader.biHeight = -size; // top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()?;
-        let old = SelectObject(hdc, hbm);
-        std::ptr::write_bytes(bits as *mut u8, 0, (size * size * 4) as usize);
-        let drew = DrawIconEx(hdc, 0, 0, hicon, size, size, 0, windows::Win32::Graphics::Gdi::HBRUSH::default(), DI_NORMAL);
-        GdiFlush();
-        let mut pixels = vec![0u8; (size * size * 4) as usize];
-        std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), pixels.len());
-        let _ = drew;
-        SelectObject(hdc, old);
-        let _ = DeleteObject(hbm);
-        let _ = DeleteDC(hdc);
-
-        // Convert straight-alpha to premultiplied if GDI produced straight alpha pixels
-        let has_unpremult = pixels.chunks_exact(4).any(|p| p[3] < 255 && (p[0] > p[3] || p[1] > p[3] || p[2] > p[3]));
-        if has_unpremult {
-            for p in pixels.chunks_exact_mut(4) {
-                let a = p[3] as u32;
-                p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
-                p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
-                p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
-            }
-        }
-        Some(BgraImage { w: size as u32, h: size as u32, data: pixels })
-    }
-
-    fn shell_icon_layer(path: &str, is_dir: bool) -> Option<BgraImage> {
-        unsafe {
-            let p = strip_verbatim(path);
-            let w = wide_null(&p);
-            let mut shfi: SHFILEINFOW = std::mem::zeroed();
-            let attr = FILE_FLAGS_AND_ATTRIBUTES(if is_dir { 0x10 } else { 0 });
-            let flags = SHGFI_ICON | SHGFI_LARGEICON;
-            let r = SHGetFileInfoW(PCWSTR(w.as_ptr()), attr, Some(&mut shfi), std::mem::size_of::<SHFILEINFOW>() as u32, flags);
-            if r == 0 || shfi.hIcon.0 == 0 {
-                return None;
-            }
-            let out = hicon_to_bgra(shfi.hIcon, 64);
-            let _ = DestroyIcon(shfi.hIcon);
-            out
+    unsafe fn set_copy_pointer() {
+        if let Ok(cur) = LoadCursorW(HINSTANCE::default(), IDC_COPY_PTR) {
+            let _ = SetCursor(cur);
         }
     }
 
-    fn upload_dib_section(img: &BgraImage) -> Option<HBITMAP> {
-        unsafe {
-            let hdc: HDC = CreateCompatibleDC(HDC::default()); if hdc.0 == 0 { return None; }
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = img.w as i32;
-            bmi.bmiHeader.biHeight = -(img.h as i32);
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB.0 as u32;
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0).ok()?;
-            let need = (img.w * img.h * 4) as usize;
-            std::ptr::copy_nonoverlapping(img.data.as_ptr(), bits as *mut u8, need);
-            let _ = DeleteDC(hdc);
-            Some(hbm)
-        }
-    }
-
-    pub fn make_shell_data_object(paths: &[String]) -> Option<IDataObject> {
-        unsafe {
-            let mut pidls: Vec<*const windows::Win32::UI::Shell::Common::ITEMIDLIST> = Vec::new();
-            for p in paths {
-                let clean = strip_verbatim(p);
-                let w = wide_null(&clean);
-                let pidl = ILCreateFromPathW(PCWSTR(w.as_ptr()));
-                if pidl.is_null() {
-                    for q in &pidls {
-                        CoTaskMemFree(Some(*q as *mut c_void));
-                    }
-                    return None;
-                }
-                pidls.push(pidl);
-            }
-            let arr_res = SHCreateShellItemArrayFromIDLists(&pidls);
-            for q in &pidls {
-                CoTaskMemFree(Some(*q as *mut c_void));
-            }
-            let arr = arr_res.ok()?;
-            arr.BindToHandler(None, &BHID_DataObject).ok()
+    unsafe fn set_arrow_pointer() {
+        if let Ok(cur) = LoadCursorW(HINSTANCE::default(), IDC_ARROW) {
+            let _ = SetCursor(cur);
         }
     }
 
@@ -321,177 +194,267 @@ mod imp {
             }
         }
 
-        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
-            DRAGDROP_S_USEDEFAULTCURSORS
-        }
-    }
-
-    /// Must run on the UI thread (OLE apartment already initialized by WebView2).
-    pub fn run_ole_drag_with_preview(hwnd_main: isize, paths: &[String]) -> AppResult<String> {
-        let paths: Vec<String> = paths.iter().filter(|p| std::path::Path::new(p).exists()).cloned().collect();
-        if paths.is_empty() {
-            return Err(ApiError::new("DRAG_EMPTY", "拖出文件列表为空或文件已不存在"));
-        }
-
-        unsafe {
-            let _ = OleInitialize(Some(std::ptr::null_mut()));
-            let data_object = make_shell_data_object(&paths)
-                .ok_or_else(|| ApiError::new("DRAG_DATAOBJECT", "无法创建 Shell 拖拽数据对象"))?;
-
-            let mut layers = Vec::new();
-            for p in paths.iter().take(2) {
-                let is_dir = std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false);
-                if let Some(l) = shell_icon_layer(p, is_dir) {
-                    layers.push(l);
+        fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
+            unsafe {
+                if (dweffect.0 & DROPEFFECT_COPY.0) != 0 {
+                    set_copy_pointer();
+                } else {
+                    set_arrow_pointer();
                 }
             }
-            let preview = compose_drag_preview(&layers, paths.len());
-            let hbm = upload_dib_section(&preview)
-                .ok_or_else(|| ApiError::new("DRAG_BITMAP", "创建拖拽预览位图失败"))?;
-
-            let mut drop_source: Option<IDropSource> = None;
-            let drop_result: AppResult<String> = (|| {
-                // Attach custom preview image to shell data object via IDragSourceHelper
-                if let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) {
-                    let shdi = SHDRAGIMAGE {
-                        sizeDragImage: SIZE { cx: preview.w as i32, cy: preview.h as i32 },
-                        ptOffset: POINT { x: 28, y: 26 },
-                        hbmpDragImage: hbm,
-                        crColorKey: COLORREF(0),
-                    };
-                    match helper.InitializeFromBitmap(&shdi, &data_object) {
-                        Ok(()) => eprintln!("Pakpak drag preview InitializeFromBitmap OK ({}x{})", preview.w, preview.h),
-                        Err(e) => {
-                            eprintln!("InitializeFromBitmap failed: {:?}, falling back to InitializeFromWindow", e);
-                            let hwnd = HWND(hwnd_main);
-                            if hwnd.0 == 0 {
-                                let _ = e;
-                            } else if let Err(e2) = helper.InitializeFromWindow(hwnd, None, &data_object) {
-                                eprintln!("InitializeFromWindow fallback also failed: {:?}", e2);
-                            }
-                        }
-                    }
-                }
-
-                let ds: IDropSource = PakDropSource.into();
-                drop_source = Some(ds.clone());
-                let mut effect = DROPEFFECT(0);
-                let hr = DoDragDrop(&data_object, &ds, DROPEFFECT_COPY, &mut effect);
-                if hr == DRAGDROP_S_DROP {
-                    Ok("Dropped".to_string())
-                } else {
-                    Ok("Cancel".to_string())
-                }
-            })();
-            drop(drop_source);
-            let _ = DeleteObject(hbm);
-            drop_result
+            S_OK
         }
     }
 
-    /// Launches Explorer's native Open With dialog (`openas` verb) which on Windows 10/11 includes
-    /// the "始终使用此应用打开" checkbox and writes a valid hashed UserChoice when user confirms.
-    /// Returns `(success, process_handle)` (caller owns `process_handle` if nonzero).
+    fn cf_hdrop_format() -> FORMATETC {
+        FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        }
+    }
+
+    fn is_cfhdrop_supported(pformatetc: *const FORMATETC) -> bool {
+        unsafe {
+            if let Some(fe) = pformatetc.as_ref() {
+                fe.cfFormat == CF_HDROP.0
+                    && fe.dwAspect == DVASPECT_CONTENT.0
+                    && fe.tymed == (TYMED_HGLOBAL.0 as u32)
+            } else {
+                false
+            }
+        }
+    }
+
+    #[implement(IEnumFORMATETC)]
+    struct HDropFormatEnum {
+        idx: Mutex<usize>,
+    }
+
+    impl HDropFormatEnum {
+        fn new_at(pos: usize) -> Self {
+            Self { idx: Mutex::new(pos) }
+        }
+        fn clone_self(&self) -> IEnumFORMATETC {
+            let cur = self.idx.lock().map(|g| *g).unwrap_or(0);
+            let e: IEnumFORMATETC = HDropFormatEnum::new_at(cur).into();
+            e
+        }
+    }
+
+    impl IEnumFORMATETC_Impl for HDropFormatEnum {
+        fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> windows::core::Result<()> {
+            if rgelt.is_null() || celt == 0 {
+                if !pceltfetched.is_null() {
+                    unsafe { *pceltfetched = 0 };
+                }
+                return Err(hr_err(S_FALSE_HRESULT));
+            }
+            let mut idx = self.idx.lock().map_err(|_| hr_err(E_FAIL_HRESULT))?;
+            let mut fetched = 0u32;
+            for i in 0..celt {
+                if *idx == 0 {
+                    unsafe { *rgelt.add(i as usize) = cf_hdrop_format() };
+                    *idx += 1;
+                    fetched += 1;
+                }
+            }
+            if !pceltfetched.is_null() {
+                unsafe { *pceltfetched = fetched };
+            }
+            if fetched == celt { Ok(()) } else { Err(hr_err(S_FALSE_HRESULT)) }
+        }
+
+        fn Skip(&self, celt: u32) -> windows::core::Result<()> {
+            let mut idx = self.idx.lock().map_err(|_| hr_err(E_FAIL_HRESULT))?;
+            let target = (*idx).saturating_add(celt as usize);
+            *idx = target.min(1);
+            if target <= 1 { Ok(()) } else { Err(hr_err(S_FALSE_HRESULT)) }
+        }
+
+        fn Reset(&self) -> windows::core::Result<()> {
+            if let Ok(mut idx) = self.idx.lock() {
+                *idx = 0;
+            }
+            Ok(())
+        }
+
+        fn Clone(&self) -> windows::core::Result<IEnumFORMATETC> {
+            Ok(self.clone_self())
+        }
+    }
+
+    pub fn build_cfhdrop_hglobal(paths: &[PathBuf]) -> windows::core::Result<HGLOBAL> {
+        if paths.is_empty() {
+            return Err(hr_err(DV_E_FORMATETC));
+        }
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            let s = clean_path_str(p);
+            wide.extend(s.encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0);
+
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let total = header_size + wide.len() * 2;
+        unsafe {
+            let hg = GlobalAlloc(GMEM_MOVEABLE, total)?;
+            let ptr = GlobalLock(hg);
+            if ptr.is_null() {
+                let _ = GlobalFree(hg);
+                return Err(hr_err(DV_E_FORMATETC));
+            }
+            let hdr = ptr as *mut DROPFILES;
+            std::ptr::write_bytes(hdr, 0, 1);
+            (*hdr).pFiles = header_size as u32;
+            (*hdr).fWide = BOOL(1);
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), (ptr as *mut u8).add(header_size) as *mut u16, wide.len());
+            let _ = GlobalUnlock(hg);
+            Ok(hg)
+        }
+    }
+
+    #[implement(IDataObject)]
+    pub struct DragOutDataObject {
+        pub shared: Arc<DragStageShared>,
+        pub inner_shell_obj: IDataObject,
+    }
+
+    impl IDataObject_Impl for DragOutDataObject {
+        fn GetData(&self, pformatetc: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
+            unsafe {
+                if is_cfhdrop_supported(pformatetc) {
+                    let items = wait_for_stage_items(&self.shared, 300_000)
+                        .ok_or_else(|| hr_err(DV_E_FORMATETC))?;
+                    let hg = build_cfhdrop_hglobal(&items)?;
+                    return Ok(STGMEDIUM {
+                        tymed: TYMED_HGLOBAL.0 as u32,
+                        u: STGMEDIUM_0 { hGlobal: hg },
+                        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                    });
+                }
+                self.inner_shell_obj.GetData(pformatetc)
+            }
+        }
+
+        fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> windows::core::Result<()> {
+            Err(hr_err(DV_E_FORMATETC))
+        }
+
+        fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
+            if is_cfhdrop_supported(pformatetc) {
+                S_OK
+            } else {
+                unsafe { self.inner_shell_obj.QueryGetData(pformatetc) }
+            }
+        }
+
+        fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
+            unsafe { (*pformatetcout).ptd = std::ptr::null_mut() };
+            E_NOTIMPL
+        }
+
+        fn SetData(&self, pformatetc: *const FORMATETC, pmedium: *const STGMEDIUM, frelease: BOOL) -> windows::core::Result<()> {
+            unsafe { self.inner_shell_obj.SetData(pformatetc, pmedium, frelease) }
+        }
+
+        fn EnumFormatEtc(&self, _dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
+            let e: IEnumFORMATETC = HDropFormatEnum::new_at(0).into();
+            Ok(e)
+        }
+
+        fn DAdvise(
+            &self,
+            _pformatetc: *const FORMATETC,
+            _advf: u32,
+            _padvsink: Option<&IAdviseSink>,
+        ) -> windows::core::Result<u32> {
+            Err(hr_err(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
+            Err(hr_err(OLE_E_ADVISENOTSUPPORTED))
+        }
+
+        fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
+            Err(hr_err(OLE_E_ADVISENOTSUPPORTED))
+        }
+    }
+
+    pub fn create_deferred_data_object(shared: Arc<DragStageShared>) -> AppResult<IDataObject> {
+        unsafe {
+            let inner: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)
+                .map_err(|e| ApiError::new("DRAG_BAG_FAIL", format!("创建 Shell 属性包失败：{}", e)))?;
+            let obj: IDataObject = DragOutDataObject { shared, inner_shell_obj: inner }.into();
+            Ok(obj)
+        }
+    }
+
+    /// Runs on a DEDICATED OLE STA thread (never on main window UI thread, never on async pool).
+    pub fn run_deferred_ole_drag_on_this_thread(shared: Arc<DragStageShared>) -> AppResult<String> {
+        unsafe {
+            let _ = OleInitialize(Some(std::ptr::null_mut()));
+            let data_object = create_deferred_data_object(shared)?;
+            let ds: IDropSource = PakDropSource.into();
+
+            set_copy_pointer();
+            let mut effect = DROPEFFECT(0);
+            let hr = DoDragDrop(&data_object, &ds, DROPEFFECT_COPY, &mut effect);
+            set_arrow_pointer();
+
+            OleUninitialize();
+            if hr == DRAGDROP_S_DROP {
+                Ok("Dropped".to_string())
+            } else {
+                Ok("Cancel".to_string())
+            }
+        }
+    }
+
     pub fn launch_openas_dialog(hwnd_main: isize, file_path: &str) -> AppResult<(bool, isize)> {
         unsafe {
             let verb = wide_null("openas");
-            let file_w = wide_null(&strip_verbatim(file_path));
+            let file_w = wide_null(file_path.strip_prefix(r"\\?\").unwrap_or(file_path));
             let mut sei = SHELLEXECUTEINFOW::default();
             sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
             sei.fMask = SEE_MASK_INVOKEIDLIST | SEE_MASK_NOCLOSEPROCESS;
-            sei.hwnd = HWND(hwnd_main);
+            sei.hwnd = windows::Win32::Foundation::HWND(hwnd_main);
             sei.lpVerb = PCWSTR(verb.as_ptr());
             sei.lpFile = PCWSTR(file_w.as_ptr());
             sei.nShow = SW_NORMAL.0;
             match ShellExecuteExW(&mut sei) {
-                Ok(()) => {
-                    let h = sei.hProcess.0 as isize;
-                    Ok((true, h))
-                }
+                Ok(()) => Ok((true, sei.hProcess.0 as isize)),
                 Err(e) => Err(ApiError::new("SHELL_OPENAS_FAIL", format!("无法打开系统打开方式窗口：{}", e))),
             }
         }
     }
 
-    /// Builds the real DIB bitmap and checks InitializeFromBitmap succeeds on a shell data object.
-    /// Does NOT call DoDragDrop (never touches cursor or screen) — safe for integration tests.
-    pub fn test_initialize_drag_image(paths: &[String]) -> (bool, bool, usize) {
+    /// Test helper: builds CF_HDROP HGLOBAL and reads it back via DragQueryFileW.
+    #[allow(dead_code)]
+    pub fn test_cfhdrop_roundtrip_paths(paths: &[PathBuf]) -> Vec<String> {
         unsafe {
-            let _ = OleInitialize(Some(std::ptr::null_mut()));
-            let data_object = match make_shell_data_object(paths) {
-                Some(d) => d,
-                None => return (false, false, 0),
+            let hg = match build_cfhdrop_hglobal(paths) {
+                Ok(h) => h,
+                Err(_) => return Vec::new(),
             };
-            let mut layers = Vec::new();
-            for p in paths.iter().take(2) {
-                if let Some(l) = shell_icon_layer(p, false) {
-                    layers.push(l);
+            let hd = HDROP(hg.0 as isize);
+            let count = DragQueryFileW(hd, 0xFFFF_FFFF, None);
+            let mut out = Vec::new();
+            for i in 0..count {
+                let mut buf = [0u16; 1024];
+                let n = DragQueryFileW(hd, i, Some(buf.as_mut_slice()));
+                if n > 0 {
+                    out.push(String::from_utf16_lossy(&buf[..n as usize]));
                 }
             }
-            let _layer_count = layers.len();
-            let preview = compose_drag_preview(&layers, paths.len());
-            let opaque_px = preview.data.chunks_exact(4).filter(|p| p[3] > 32).count();
-
-            // 2) Our proper DIB section approach -> InitializeFromBitmap must return S_OK
-            let ok_dib = if let Some(hbm) = upload_dib_section(&preview) {
-                let mut shdi = SHDRAGIMAGE {
-                    sizeDragImage: SIZE { cx: preview.w as i32, cy: preview.h as i32 },
-                    ptOffset: POINT { x: 28, y: 26 },
-                    hbmpDragImage: hbm,
-                    crColorKey: COLORREF(0),
-                };
-                let ok = if let Ok(helper) = CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) {
-                    helper.InitializeFromBitmap(&shdi, &data_object).is_ok()
-                } else {
-                    false
-                };
-                let _ = DeleteObject(hbm);
-                ok
-            } else {
-                false
-            };
-            (ok_dib, true, opaque_px)
+            let _ = GlobalFree(hg);
+            out
         }
     }
 }
 
-pub use imp::*;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn solid_icon(w: u32, h: u32, b: u8, g: u8, r: u8) -> BgraImage {
-        let mut data = Vec::with_capacity((w * h * 4) as usize);
-        for _ in 0..(w * h) {
-            data.extend_from_slice(&[b, g, r, 255]);
-        }
-        BgraImage { w, h, data }
-    }
-
-    #[test]
-    fn preview_composes_stack_and_count_badge_premultiplied() {
-        let l1 = solid_icon(32, 32, 10, 20, 30);
-        let l2 = solid_icon(32, 32, 40, 50, 60);
-        let out = compose_drag_preview(&[l1, l2], 3);
-        assert_eq!((out.w, out.h), (136, 126));
-        assert_eq!(out.data.len(), (136 * 126 * 4) as usize);
-        let opaque = out.data.chunks_exact(4).filter(|p| p[3] == 255).count();
-        assert!(opaque > 3000, "expected stacked icons + badge opaque pixels, got {opaque}");
-        // Accent badge present (BGR ~ 68,93,181 opaque)
-        let badge_px = out.data.chunks_exact(4).filter(|p| p[3] == 255 && p[2] == 181 && p[1] == 93 && p[0] == 68).count();
-        assert!(badge_px > 500, "badge circle missing (pixels={badge_px})");
-        // Premultiplied invariant holds for every pixel
-        assert!(out.data.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
-    }
-
-    #[test]
-    fn single_item_has_no_badge_and_empty_layers_has_fallback() {
-        let l1 = solid_icon(20, 20, 5, 5, 5);
-        let single = compose_drag_preview(&[l1], 1);
-        let badge_px = single.data.chunks_exact(4).filter(|p| p[3] == 255 && p[2] == 181 && p[1] == 93 && p[0] == 68).count();
-        assert_eq!(badge_px, 0, "single-item drag should not draw count badge");
-        let empty = compose_drag_preview(&[], 1);
-        assert!(empty.data.chunks_exact(4).any(|p| p[3] > 200), "fallback icon should render when layers empty");
-    }
-}
+#[cfg(windows)]
+pub use win::*;
