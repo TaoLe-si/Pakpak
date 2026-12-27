@@ -503,7 +503,7 @@ fn windows_file_association_lifecycle_non_destructive() {
 fn context_menu_lifecycle_non_destructive() {
     let _guard = hkcu_test_guard();
     use pakpak_lib::types::ContextMenuOptions;
-    use pakpak_lib::{shell_menu, win32};
+    use pakpak_lib::shell_menu;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
     use winreg::RegKey;
 
@@ -733,7 +733,6 @@ fn deferred_cfhdrop_dataobject_delivers_staged_files_and_folders() {
         lindex: -1,
         tymed: 1, // TYMED_HGLOBAL
     };
-    use windows::Win32::System::Com::IDataObject as _;
     let medium = unsafe { dobj.GetData(&fmt) }.expect("GetData(CF_HDROP) must return valid medium after stage complete");
     assert_eq!(medium.tymed, 1);
     let hg = unsafe { medium.u.hGlobal };
@@ -746,6 +745,13 @@ fn deferred_cfhdrop_dataobject_delivers_staged_files_and_folders() {
         let n = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hd, i, Some(buf.as_mut_slice())) };
         got_paths.push(String::from_utf16_lossy(&buf[..n as usize]));
     }
+    // QueryGetData for unsupported formats (like Shell IDList) must NOT claim S_OK
+    let unsupported_fmt = windows::Win32::System::Com::FORMATETC {
+        cfFormat: 65000, ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 1,
+    };
+    let hr_unsup = unsafe { dobj.QueryGetData(&unsupported_fmt) };
+    assert_ne!(hr_unsup.0, 0, "QueryGetData for unsupported format must not return S_OK");
+
     let expect_a = f1.to_string_lossy().to_string();
     let expect_b = d1.to_string_lossy().to_string();
     assert!(got_paths.iter().any(|p| p.eq_ignore_ascii_case(&expect_a)), "got {got_paths:?} missing {expect_a}");
@@ -763,4 +769,55 @@ fn statuses_reflect_real_system_resolution_not_just_hkcu_string() {
     if !eff.is_empty() && !eff.eq_ignore_ascii_case("Pakpak.zip") {
         assert!(!zip_row.is_default, ".zip resolves to {} in Windows, so is_default must be false (not falsely report Pakpak)", eff);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_idroptarget_copies_deferred_cfhdrop_into_real_target_folder() {
+    use windows::Win32::System::Com::IBindCtx;
+    use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, DROPEFFECT, DROPEFFECT_COPY};
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+    use windows::Win32::UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName};
+
+    unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
+    let tmp = tempfile::tempdir().unwrap();
+    let target_dir = tmp.path().join("drop_target_folder");
+    std::fs::create_dir_all(&target_dir).unwrap();
+
+    let staged = tmp.path().join("staged_src");
+    std::fs::create_dir_all(staged.join("subfolder")).unwrap();
+    std::fs::write(staged.join("subfolder").join("a.txt"), b"payload-A").unwrap();
+    std::fs::write(staged.join("hello.txt"), b"payload-hello").unwrap();
+
+    // Simulate background extraction still running at drag start (finishes after 120ms, while GetData waits)
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shared = pakpak_lib::dragout::new_drag_stage_shared(cancel);
+    let s2 = shared.clone();
+    let item_paths = vec![staged.join("subfolder"), staged.join("hello.txt")];
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        pakpak_lib::dragout::complete_drag_stage(&s2, Some(item_paths));
+    });
+
+    let dobj = pakpak_lib::dragout::create_deferred_data_object(shared).unwrap();
+
+    let path_str = target_dir.to_string_lossy().replace('/', "\\");
+    let wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None::<&IBindCtx>) }
+        .expect("bind target IShellItem");
+    let drop_target: IDropTarget = unsafe { item.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject) }
+        .expect("bind shell IDropTarget via BHID_SFUIObject");
+
+    let mut effect = DROPEFFECT(DROPEFFECT_COPY.0);
+    let pt = windows::Win32::Foundation::POINTL { x: 10, y: 10 };
+    let ks = MODIFIERKEYS_FLAGS(1); // MK_LBUTTON
+
+    unsafe { drop_target.DragEnter(&dobj, ks, pt, &mut effect) }.expect("shell DragEnter");
+    assert!(effect.0 != 0, "shell drop target refused IDataObject at DragEnter (effect={})", effect.0);
+
+    unsafe { drop_target.Drop(&dobj, ks, pt, &mut effect) }.expect("shell Drop");
+
+    assert_eq!(std::fs::read(target_dir.join("subfolder").join("a.txt")).unwrap(), b"payload-A", "folder file not dropped to target!");
+    assert_eq!(std::fs::read(target_dir.join("hello.txt")).unwrap(), b"payload-hello", "hello.txt not dropped to target!");
+    unsafe { OleUninitialize(); }
 }

@@ -823,19 +823,24 @@ async fn start_archive_drag_out(
         let shared_w = shared.clone();
 
         let worker = std::thread::spawn(move || {
-            let rep = Arc::new(ProgressReporter::new(app_w, task_id_w.clone(), "extract", est_total.max(1), cancel_w));
-            let r = engine::extract_for_drag_with_reporter(&ss_w, &req.session_id, &uniq_w, pwd_w, &staging_w, rep);
-            ts_w.end(&task_id_w);
-            match r {
-                Ok(items) => dragout::complete_drag_stage(&shared_w, Some(items)),
-                Err(_) => dragout::complete_drag_stage(&shared_w, None),
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rep = Arc::new(ProgressReporter::new(app_w, task_id_w.clone(), "extract", est_total.max(1), cancel_w));
+                engine::extract_for_drag_with_reporter(&ss_w, &req.session_id, &uniq_w, pwd_w, &staging_w, rep)
+            }));
+            match res {
+                Ok(Ok(items)) => dragout::complete_drag_stage(&shared_w, Some(items)),
+                _ => dragout::complete_drag_stage(&shared_w, None),
             }
+            ts_w.end(&task_id_w);
         });
 
         let shared_ole = shared.clone();
         let (tx, rx) = std::sync::mpsc::channel::<AppResult<String>>();
         let ole_thread = std::thread::spawn(move || {
-            let r = dragout::run_deferred_ole_drag_on_this_thread(shared_ole);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dragout::run_deferred_ole_drag_on_this_thread(shared_ole)
+            }))
+            .unwrap_or_else(|_| Err(ApiError::new("DRAG_PANIC", "系统拖拽异常中断")));
             let _ = tx.send(r);
         });
 

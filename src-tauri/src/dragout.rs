@@ -129,14 +129,14 @@ mod win {
     use std::sync::{Arc, Mutex};
     use windows::core::*;
     use windows::Win32::Foundation::{
-        BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DV_E_FORMATETC, E_NOTIMPL, GlobalFree, HGLOBAL,
-        HINSTANCE, OLE_E_ADVISENOTSUPPORTED, S_OK,
+        BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+        E_NOTIMPL, GlobalFree, HGLOBAL, HINSTANCE, OLE_E_ADVISENOTSUPPORTED, S_OK,
     };
     use windows::Win32::System::Com::{
         IDataObject, IDataObject_Impl, IAdviseSink, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
         FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL, DVASPECT_CONTENT,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::{
         DoDragDrop, OleInitialize, OleUninitialize, IDropSource, IDropSource_Impl, CF_HDROP,
         DROPEFFECT, DROPEFFECT_COPY,
@@ -144,7 +144,7 @@ mod win {
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
     use windows::Win32::UI::Shell::{
         DragQueryFileW, HDROP, ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_INVOKEIDLIST,
-        SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject, DROPFILES,
+        SEE_MASK_NOCLOSEPROCESS, DROPFILES,
     };
     use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, SW_NORMAL};
 
@@ -196,13 +196,15 @@ mod win {
 
         fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
             unsafe {
-                if (dweffect.0 & DROPEFFECT_COPY.0) != 0 {
-                    set_copy_pointer();
-                } else {
-                    set_arrow_pointer();
+                let cursor_pcw = if (dweffect.0 & DROPEFFECT_COPY.0) != 0 { IDC_COPY_PTR } else { IDC_ARROW };
+                match LoadCursorW(HINSTANCE::default(), cursor_pcw) {
+                    Ok(cur) => {
+                        let _ = SetCursor(cur);
+                        S_OK
+                    }
+                    Err(_) => DRAGDROP_S_USEDEFAULTCURSORS,
                 }
             }
-            S_OK
         }
     }
 
@@ -317,15 +319,51 @@ mod win {
         }
     }
 
+    fn hglobal_to_vec(hg: HGLOBAL) -> Vec<u8> {
+        unsafe {
+            let sz = GlobalSize(hg);
+            if sz == 0 {
+                return Vec::new();
+            }
+            let ptr = GlobalLock(hg);
+            if ptr.is_null() {
+                return Vec::new();
+            }
+            let mut v = vec![0u8; sz];
+            std::ptr::copy_nonoverlapping(ptr as *const u8, v.as_mut_ptr(), sz);
+            let _ = GlobalUnlock(hg);
+            v
+        }
+    }
+
+    fn vec_to_hglobal(v: &[u8]) -> windows::core::Result<HGLOBAL> {
+        unsafe {
+            let hg = GlobalAlloc(GMEM_MOVEABLE, v.len().max(1))?;
+            let ptr = GlobalLock(hg);
+            if ptr.is_null() {
+                let _ = GlobalFree(hg);
+                return Err(hr_err(DV_E_FORMATETC));
+            }
+            if !v.is_empty() {
+                std::ptr::copy_nonoverlapping(v.as_ptr(), ptr as *mut u8, v.len());
+            }
+            let _ = GlobalUnlock(hg);
+            Ok(hg)
+        }
+    }
+
     #[implement(IDataObject)]
     pub struct DragOutDataObject {
         pub shared: Arc<DragStageShared>,
-        pub inner_shell_obj: IDataObject,
+        pub stored: Mutex<Vec<(u16, Vec<u8>)>>, // pure-Rust SetData property storage (NO SHCreateDataObject!)
     }
 
     impl IDataObject_Impl for DragOutDataObject {
         fn GetData(&self, pformatetc: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
             unsafe {
+                if pformatetc.is_null() {
+                    return Err(hr_err(DV_E_FORMATETC));
+                }
                 if is_cfhdrop_supported(pformatetc) {
                     let items = wait_for_stage_items(&self.shared, 300_000)
                         .ok_or_else(|| hr_err(DV_E_FORMATETC))?;
@@ -336,7 +374,20 @@ mod win {
                         pUnkForRelease: std::mem::ManuallyDrop::new(None),
                     });
                 }
-                self.inner_shell_obj.GetData(pformatetc)
+                // Serve previously SetData stored formats from our own pure-Rust map
+                if (*pformatetc).tymed == (TYMED_HGLOBAL.0 as u32) {
+                    if let Ok(map) = self.stored.lock() {
+                        if let Some((_, bytes)) = map.iter().find(|(cf, _)| *cf == (*pformatetc).cfFormat) {
+                            let hg = vec_to_hglobal(bytes)?;
+                            return Ok(STGMEDIUM {
+                                tymed: TYMED_HGLOBAL.0 as u32,
+                                u: STGMEDIUM_0 { hGlobal: hg },
+                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                            });
+                        }
+                    }
+                }
+                Err(hr_err(DV_E_FORMATETC))
             }
         }
 
@@ -345,20 +396,48 @@ mod win {
         }
 
         fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
-            if is_cfhdrop_supported(pformatetc) {
-                S_OK
-            } else {
-                unsafe { self.inner_shell_obj.QueryGetData(pformatetc) }
+            unsafe {
+                if pformatetc.is_null() {
+                    return DV_E_FORMATETC;
+                }
+                if is_cfhdrop_supported(pformatetc) {
+                    return S_OK;
+                }
+                if (*pformatetc).tymed == (TYMED_HGLOBAL.0 as u32) {
+                    if let Ok(map) = self.stored.lock() {
+                        if map.iter().any(|(cf, _)| *cf == (*pformatetc).cfFormat) {
+                            return S_OK;
+                        }
+                    }
+                }
             }
+            DV_E_FORMATETC
         }
 
         fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
-            unsafe { (*pformatetcout).ptd = std::ptr::null_mut() };
+            unsafe { if !pformatetcout.is_null() { (*pformatetcout).ptd = std::ptr::null_mut() } };
             E_NOTIMPL
         }
 
         fn SetData(&self, pformatetc: *const FORMATETC, pmedium: *const STGMEDIUM, frelease: BOOL) -> windows::core::Result<()> {
-            unsafe { self.inner_shell_obj.SetData(pformatetc, pmedium, frelease) }
+            unsafe {
+                if pformatetc.is_null() || pmedium.is_null() {
+                    return Ok(());
+                }
+                if (*pmedium).tymed == (TYMED_HGLOBAL.0 as u32) {
+                    let hg = (*pmedium).u.hGlobal;
+                    let bytes = hglobal_to_vec(hg);
+                    let cf = (*pformatetc).cfFormat;
+                    if let Ok(mut map) = self.stored.lock() {
+                        map.retain(|(c, _)| *c != cf);
+                        map.push((cf, bytes));
+                    }
+                    if frelease.as_bool() {
+                        let _ = GlobalFree(hg);
+                    }
+                }
+            }
+            Ok(())
         }
 
         fn EnumFormatEtc(&self, _dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
@@ -385,32 +464,40 @@ mod win {
     }
 
     pub fn create_deferred_data_object(shared: Arc<DragStageShared>) -> AppResult<IDataObject> {
-        unsafe {
-            let inner: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)
-                .map_err(|e| ApiError::new("DRAG_BAG_FAIL", format!("创建 Shell 属性包失败：{}", e)))?;
-            let obj: IDataObject = DragOutDataObject { shared, inner_shell_obj: inner }.into();
-            Ok(obj)
+        let obj: IDataObject = DragOutDataObject { shared, stored: Mutex::new(Vec::new()) }.into();
+        Ok(obj)
+    }
+
+    struct CursorGuard;
+    impl Drop for CursorGuard {
+        fn drop(&mut self) {
+            unsafe { set_arrow_pointer() };
         }
     }
 
     /// Runs on a DEDICATED OLE STA thread (never on main window UI thread, never on async pool).
+    struct OleGuard;
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+
     pub fn run_deferred_ole_drag_on_this_thread(shared: Arc<DragStageShared>) -> AppResult<String> {
-        unsafe {
-            let _ = OleInitialize(Some(std::ptr::null_mut()));
-            let data_object = create_deferred_data_object(shared)?;
-            let ds: IDropSource = PakDropSource.into();
+        unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
+        let _ole_guard = OleGuard;       // dropped last
+        let _cursor_guard = CursorGuard; // dropped first -> restores arrow cursor before OleUninitialize
+        let data_object = create_deferred_data_object(shared)?;
+        let ds: IDropSource = PakDropSource.into();
 
-            set_copy_pointer();
-            let mut effect = DROPEFFECT(0);
-            let hr = DoDragDrop(&data_object, &ds, DROPEFFECT_COPY, &mut effect);
-            set_arrow_pointer();
+        unsafe { set_copy_pointer() };
+        let mut effect = DROPEFFECT(0);
+        let hr = unsafe { DoDragDrop(&data_object, &ds, DROPEFFECT_COPY, &mut effect) };
 
-            OleUninitialize();
-            if hr == DRAGDROP_S_DROP {
-                Ok("Dropped".to_string())
-            } else {
-                Ok("Cancel".to_string())
-            }
+        if hr == DRAGDROP_S_DROP {
+            Ok("Dropped".to_string())
+        } else {
+            Ok("Cancel".to_string())
         }
     }
 
