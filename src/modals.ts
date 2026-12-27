@@ -552,12 +552,12 @@ export function showSettingsModal(ctx: {
           </div>
           <div class="card-box assoc-top-card">
             <div class="assoc-action-line">
-              <button class="btn primary" id="btn-set-default-tool" title="把推荐压缩格式的默认打开方式设为 Pakpak">设为默认压缩工具</button>
+              <button class="btn primary" id="btn-set-default-tool" title="先把无哈希保护的后缀直接设为 Pakpak 默认；未生效的后缀可用右侧「系统弹窗确认默认」">设为默认压缩工具</button>
               <button class="btn sm" id="btn-set-checked-default" title="把下方勾选的后缀名默认打开方式设为 Pakpak">按勾选设为默认</button>
-              <button class="btn sm" id="btn-open-win-settings" title="打开 Windows 设置 → 默认应用">系统设置</button>
-              <span class="assoc-inline-hint" title="所有关联操作仅写入当前用户注册表 HKCU，无需管理员权限">HKCU 写入，无需管理员权限</span>
+              <button class="btn sm" id="btn-openas-default-exts" title="对未生效的后缀逐个弹出 Windows 原生确认窗口，勾选「始终使用」后选 Pakpak，由系统写入哈希确保生效">系统弹窗确认默认</button>
+              <button class="btn sm" id="btn-open-win-settings" title="打开 Windows 设置 → 默认应用（可点「按文件类型指定默认应用」手动改）">系统设置</button>
             </div>
-            ${assocMsg ? `<div class="assoc-msg ${assocMsg.includes("失败") || assocMsg.includes("错误") ? "err" : "ok"}">${escapeHtml(assocMsg)}</div>` : ""}
+            ${assocMsg ? `<div class="assoc-msg ${assocMsg.startsWith("部分完成") || assocMsg.startsWith("正在处理") ? "warn" : assocMsg.includes("失败") || assocMsg.includes("错误") ? "err" : "ok"}">${escapeHtml(assocMsg)}</div>` : ""}
             <div class="assoc-sub-line">
               <span class="assoc-sub-label" title="勾选下方后缀名后点击右侧按钮，Pakpak 会出现在右键「打开方式」列表中，不改变系统默认软件">关联后缀名（仅加右键“打开方式”，不改默认）</span>
               <div class="assoc-sub-btns">
@@ -566,7 +566,7 @@ export function showSettingsModal(ctx: {
               </div>
             </div>
           </div>
-          <div class="assoc-tip-line" title="若个别后缀名受 Windows 默认应用哈希保护未立即生效，请点击「系统设置」搜索 Pakpak 确认">「默认」按系统真实生效项统计（UserChoice / Classes 默认值），仅加入打开方式不计入默认。</div>
+          <div class="assoc-tip-line" title="「默认」同时核对注册表默认记录与系统实际解析器（双击真的会用 Pakpak 打开才算）；Windows 10/11 的哈希保护会忽略直接写注册表的受保护后缀默认（如 WinRAR 的 .zip/.7z/.rar），这些后缀请点击「系统弹窗确认默认」在 Windows 原生窗口勾选「始终使用此应用」后选 Pakpak，由系统自己写入合法哈希。">「默认」按双击真实生效统计；受保护后缀请用「系统弹窗确认默认」写入系统哈希。</div>
 
           <div class="preset-bar assoc-preset-bar">
             <button class="preset-chip" data-preset="recommended">推荐格式</button>
@@ -615,6 +615,40 @@ export function showSettingsModal(ctx: {
           });
         };
 
+        const runOpenAsConfirm = async (pendingExts: string[]) => {
+          if (pendingExts.length === 0 || assocBusy) return;
+          assocBusy = true;
+          let okCount = 0;
+          let lastErr = "";
+          try {
+            for (let i = 0; i < pendingExts.length; i++) {
+              const ext = pendingExts[i];
+              assocMsg = `正在处理 ${ext}（第 ${i + 1}/${pendingExts.length} 项）：已弹出 Windows「打开方式」窗口，请选择 Pakpak 并勾选「始终使用此应用打开」后点「确定」（点取消会跳到下一项）。`;
+              renderAssocTab(target);
+              try {
+                assocRows = await api.confirmDefaultViaOpenAs([ext]);
+              } catch (err) {
+                lastErr = `${ext}: ${errMessage(err)}`;
+              }
+              const rNow = assocRows!.find((r) => r.ext === ext);
+              if (rNow?.isDefault) okCount++;
+            }
+            const stillLeft = pendingExts.filter((ext) => !assocRows!.find((r) => r.ext === ext)?.isDefault);
+            if (stillLeft.length === 0) {
+              assocMsg = lastErr
+                ? `部分完成：${okCount} 项已设为 Pakpak 默认；另有个别调用报错：${lastErr}`
+                : `完成：${okCount} 个后缀名现已由 Pakpak 默认打开（系统哈希已生效）。`;
+            } else {
+              assocMsg = `部分完成：${okCount} 项已由 Pakpak 默认打开；其余 ${stillLeft.length} 项（${stillLeft.slice(0, 6).join(" ")}）未切换，可点「系统弹窗确认默认」重试或在「系统设置」中指定。`;
+            }
+          } catch (e) {
+            assocMsg = "系统弹窗确认默认失败：" + errMessage(e);
+          } finally {
+            assocBusy = false;
+          }
+          renderAssocTab(target);
+        };
+
         target.querySelectorAll<HTMLInputElement>(".assoc-check").forEach((cb) => {
           cb.addEventListener("change", (e) => {
             e.stopPropagation();
@@ -656,9 +690,18 @@ export function showSettingsModal(ctx: {
                 draft.associatedExtensions = Array.from(checkedExts);
               }
               const rowSt = assocRows.find((r) => r.ext === ext);
-              assocMsg = rowSt?.isDefault
-                ? `已将 ${ext} 的默认打开方式设为 Pakpak。`
-                : `已请求将 ${ext} 设为默认；系统当前生效处理程序为「${rowSt?.currentHandler || "未指定（仅打开方式候选）"}」，受 Windows 默认应用保护未自动切换时可点「系统设置」确认。`;
+              if (rowSt?.isDefault) {
+                assocMsg = `已将 ${ext} 的默认打开方式设为 Pakpak（已生效）。`;
+              } else {
+                // Protected by Windows hash policy -> open native confirmation for this single extension
+                assocMsg = `${ext} 直接写入被系统保护忽略，正在打开 Windows 原生确认窗口…`;
+                renderAssocTab(target);
+                assocRows = await api.confirmDefaultViaOpenAs([ext]);
+                const after = assocRows.find((r) => r.ext === ext);
+                assocMsg = after?.isDefault
+                  ? `已将 ${ext} 的默认打开方式设为 Pakpak（已通过系统确认生效）。`
+                  : `已关闭系统确认窗口；${ext} 当前仍由「${after?.currentHandler || "未指定"}」打开，可再次点击「设为默认」重试或点「系统设置」。`;
+              }
             } catch (err) {
               assocMsg = "设置失败：" + errMessage(err);
             } finally {
@@ -717,6 +760,18 @@ export function showSettingsModal(ctx: {
           }
         });
 
+        target.querySelector("#btn-openas-default-exts")?.addEventListener("click", async () => {
+          if (assocBusy) return;
+          const baseList = checkedExts.size > 0 ? Array.from(checkedExts) : assocRows!.filter((r) => r.recommended).map((r) => r.ext);
+          const pending = assocRows!.filter((r) => baseList.includes(r.ext) && !r.isDefault).map((r) => r.ext);
+          if (pending.length === 0) {
+            assocMsg = "所选后缀名已经全部默认由 Pakpak 打开，无需再确认。";
+            renderAssocTab(target);
+            return;
+          }
+          await runOpenAsConfirm(pending);
+        });
+
         target.querySelector("#btn-set-default-tool")?.addEventListener("click", async () => {
           if (assocBusy) return;
           assocBusy = true;
@@ -728,9 +783,11 @@ export function showSettingsModal(ctx: {
             checkedExts = new Set(recommendedExts);
             draft.associatedExtensions = Array.from(checkedExts);
             const nowDef = assocRows.filter((r) => recommendedExts.includes(r.ext) && r.isDefault).length;
-            assocMsg = `已执行「设为默认压缩工具」：为 ${recommendedExts.length} 种推荐压缩格式设置了 Pakpak 为默认，当前系统已生效 ${nowDef} 项默认关联。`;
-            if (nowDef < recommendedExts.length) {
-              assocMsg += " 其余后缀名受 Windows 默认应用保护未自动切换，可点击「系统设置」搜索 Pakpak 一键设为默认。";
+            const leftExts = assocRows.filter((r) => recommendedExts.includes(r.ext) && !r.isDefault).map((r) => r.ext);
+            if (leftExts.length === 0) {
+              assocMsg = `已将全部 ${nowDef} 种推荐压缩格式设为 Pakpak 默认并已生效。`;
+            } else {
+              assocMsg = `部分完成：已直接生效 ${nowDef}/${recommendedExts.length} 项。其余 ${leftExts.length} 项（${leftExts.slice(0, 6).join(" ")}${leftExts.length > 6 ? " 等" : ""}）被系统保护忽略写入，当前仍由原软件打开——点击上方「系统弹窗确认默认」逐个勾选确认即可 100% 生效。`;
             }
           } catch (e) {
             assocMsg = "设为默认压缩工具失败：" + errMessage(e);
@@ -752,7 +809,10 @@ export function showSettingsModal(ctx: {
             const exts = Array.from(checkedExts);
             assocRows = await api.setDefaultOpenWith(exts);
             const nowDef = assocRows.filter((r) => exts.includes(r.ext) && r.isDefault).length;
-            assocMsg = `已为 ${exts.length} 个勾选后缀名设置 Pakpak 默认打开方式，当前系统生效 ${nowDef} 项。`;
+            const leftExts = assocRows.filter((r) => exts.includes(r.ext) && !r.isDefault).map((r) => r.ext);
+            assocMsg = leftExts.length === 0
+              ? `已为 ${nowDef} 个勾选后缀名设为 Pakpak 默认并生效。`
+              : `部分完成：直接生效 ${nowDef}/${exts.length} 项；其余 ${leftExts.length} 项（${leftExts.slice(0, 6).join(" ")}）被系统哈希保护忽略，请点击「系统弹窗确认默认」完成设置。`;
             draft.associatedExtensions = exts;
           } catch (e) {
             assocMsg = "设置默认失败：" + errMessage(e);

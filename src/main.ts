@@ -1652,10 +1652,9 @@ async function runExtractArchiveInto(
         folderMode: opts.folderMode,
         overwriteMode: opts.overwriteMode,
         password: pwd,
-        taskId: attempt === 0 ? taskId : genTaskId("extract-retry"),
+        taskId,
         openAfter: opts.openAfter,
       };
-      if (attempt > 0) registerTaskUi(req.taskId, `解压 ${opts.titleLabel}`, "extract");
       try {
         const res = await api.extractArchive(req);
         toast(`解压完成：${res.writtenFiles} 个文件已写入（跳过 ${res.skippedFiles} 项）`, "success", {
@@ -2159,6 +2158,41 @@ function renderTaskCards(): void {
       else api.revealPath(out);
     });
   });
+
+  updateStatusTaskBar(items);
+}
+
+function updateStatusTaskBar(items: Array<{ id: string; title: string; phase: string; last: TaskProgress | null }>): void {
+  const box = document.getElementById("status-task");
+  if (!box) return;
+  const running = items.filter((t) => !(t.last?.done));
+  if (running.length === 0) {
+    box.classList.add("hidden");
+    return;
+  }
+  running.sort((a, b) => (a.phase === "extract" ? -1 : 0) - (b.phase === "extract" ? -1 : 0));
+  const cur = running[running.length - 1];
+  const last = cur.last;
+  const pct = last ? Math.max(0, Math.min(100, last.percent)) : 0;
+  const indet = !last || last.total === 0;
+  box.classList.remove("hidden");
+  box.title = `${cur.title} · ${last ? `已处理 ${formatBytes(last.processed)}${last.total > 0 ? " / " + formatBytes(last.total) : ""}${formatSpeed(last.speedBps) ? " · " + formatSpeed(last.speedBps) : ""}` : "准备中…"}`;
+  (document.getElementById("status-task-label") as HTMLElement).textContent =
+    (cur.phase === "extract" ? "正在解压" : cur.phase === "compress" ? "正在压缩" : "正在测试") + (indet ? "…" : ` ${Math.floor(pct)}%`);
+  const bar = document.getElementById("status-task-bar") as HTMLElement;
+  bar.classList.toggle("indeterminate", indet);
+  (document.getElementById("status-task-fill") as HTMLElement).style.width = `${Math.min(100, pct).toFixed(1)}%`;
+  (document.getElementById("status-task-bytes") as HTMLElement).textContent = indet && last
+    ? formatBytes(last.processed)
+    : last
+      ? `${formatBytes(last.processed)}${last.total > 0 ? "/" + formatBytes(last.total) : ""}`
+      : "";
+  const btn = document.getElementById("status-task-cancel") as HTMLButtonElement | null;
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "取消";
+    btn.dataset.taskId = cur.id;
+  }
 }
 
 // ---------------- Context Menu Builders ----------------
@@ -2937,7 +2971,7 @@ function setupTauriEvents(): void {
     if (existing) {
       existing.last = p;
       if (p.done && !existing.hideTimer) {
-        const delay = p.success || p.message === "操作已取消" ? 3600 : 12000;
+        const delay = p.success || p.message === "操作已取消" ? 8000 : 15000;
         existing.hideTimer = window.setTimeout(() => {
           existing.dismissed = true;
           renderTaskCards();
@@ -3102,7 +3136,7 @@ async function runArchiveDragOut(
 
       showDragBadge(`正在拖拽 ${res.items.length} 项到目标文件夹…（Esc 取消）`);
       try {
-        const outcome = await api.startDragFiles(res.items, res.iconBase64);
+        const outcome = await api.startDragFiles(res.items);
         hideDragBadge();
         // Explorer may copy asynchronously via CopyEngine; delay cleanup on successful drop.
         const delay = outcome === "Dropped" ? 45_000 : 2_000;
@@ -3339,6 +3373,28 @@ async function initApp(): Promise<void> {
       openSettingsModalFlow("about");
     } else if (offView === "compress") {
       void openCompressDialogFlow([]);
+    } else if (offView === "progress-demo") {
+      window.setTimeout(() => {
+        const id = "offscreen-progress-extract";
+        registerTaskUi(id, "大型项目资料.7z", "extract");
+        const t = state.taskUi.get(id);
+        if (t) {
+          t.last = {
+            taskId: id,
+            phase: "extract",
+            percent: 46.5,
+            processed: 48 * 1024 * 1024,
+            total: 104 * 1024 * 1024,
+            speedBps: 24 * 1024 * 1024,
+            currentFile: "资料/项目文档/2026年度报告.pdf",
+            done: false,
+            success: false,
+            message: "",
+            outputPath: "",
+          };
+        }
+        renderTaskCards();
+      }, 500);
     } else if (offView === "compress-dropdown") {
       void openCompressDialogFlow([]);
       window.setTimeout(() => {

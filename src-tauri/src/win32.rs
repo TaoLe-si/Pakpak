@@ -276,6 +276,19 @@ mod imp {
         }
     }
 
+    pub fn close_handle_raw(h: isize) {
+        if h != 0 {
+            unsafe { let _ = CloseHandle(h as *mut c_void); }
+        }
+    }
+
+    pub fn handle_signaled(h: isize) -> bool {
+        if h == 0 {
+            return false;
+        }
+        unsafe { WaitForSingleObject(h as *mut c_void, 0) == 0 } // WAIT_OBJECT_0
+    }
+
     pub fn notify_assoc_changed() {
         unsafe {
             SHChangeNotify(0x0800_0000i32, 0, std::ptr::null(), std::ptr::null());
@@ -391,6 +404,8 @@ mod stub {
     pub fn effective_prog_id(_e: &str) -> String {
         String::new()
     }
+    pub fn close_handle_raw(_h: isize) {}
+    pub fn handle_signaled(_h: isize) -> bool { false }
     pub fn notify_assoc_changed() {}
     pub fn has_visible_render_widget(_h: isize) -> bool { true }
     pub fn has_visible_render_widget_for_current_process() -> bool { true }

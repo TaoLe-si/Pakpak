@@ -1,4 +1,5 @@
 pub mod codecs;
+pub mod dragout;
 pub mod detect;
 pub mod engine;
 pub mod errors;
@@ -580,6 +581,157 @@ async fn set_open_with_association(exts: Vec<String>, enabled: bool) -> AppResul
 }
 
 #[tauri::command]
+async fn start_native_drag(app: AppHandle, items: Vec<String>) -> AppResult<String> {
+    let hwnd_main = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    spawn_heavy(move || {
+        let (tx, rx) = std::sync::mpsc::channel::<AppResult<String>>();
+        app.run_on_main_thread(move || {
+            let r = dragout::run_ole_drag_with_preview(hwnd_main, &items);
+            let _ = tx.send(r);
+        })
+        .map_err(|e| ApiError::new("DRAG_MAIN_THREAD", e.to_string()))?;
+        rx.recv()
+            .map_err(|_| ApiError::new("DRAG_CHANNEL", "拖拽消息通道关闭"))?
+    })
+    .await
+}
+
+/// Generates a small valid sample archive/file for `openas` dialog so if Explorer opens it once after
+/// user checks "始终使用", Pakpak can open it cleanly instead of erroring on corrupt bytes.
+fn make_openas_sample(ext: &str) -> AppResult<PathBuf> {
+    let root = std::env::temp_dir().join("PakpakOpenAs");
+    std::fs::create_dir_all(&root)?;
+    // Clean samples older than 1 day
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        let cutoff = std::time::Duration::from_secs(24 * 3600);
+        for e in rd.flatten() {
+            if let Ok(md) = e.metadata() {
+                if md.modified().ok().and_then(|t| t.elapsed().ok()).map(|d| d > cutoff).unwrap_or(false) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+    let clean_ext = if ext.starts_with('.') { ext.to_string() } else { format!(".{ext}") };
+    let dest = root.join(format!("PakpakSample{}", clean_ext));
+    // Avoid recompressing if sample already exists and non-empty
+    if dest.is_file() && std::fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(dest);
+    }
+
+    let fmt = clean_ext.trim_start_matches('.').to_ascii_lowercase();
+    let content = ("Pakpak 默认打开方式测试样本文件。
+").repeat(4).into_bytes();
+    let src_path = root.join(format!("_inner_readme_{}.txt", fmt.replace('.', "_")));
+    std::fs::write(&src_path, &content)?;
+
+    let can_compress_fmt = matches!(
+        fmt.as_str(),
+        "zip" | "7z" | "rar" | "tar" | "tgz" | "tbz2" | "txz" | "cab" | "cpio" | "gz" | "bz2" | "xz" | "zst" | "lzma" | "lz" | "lz4" | "br" | "z"
+    );
+    let compressed_ok = if can_compress_fmt {
+        let tmp_out = root.join(format!("_gen_{}{}", std::process::id(), clean_ext));
+        let req = CompressRequest {
+            sources: vec![src_path.to_string_lossy().to_string()],
+            dest_path: tmp_out.to_string_lossy().to_string(),
+            format: fmt.clone(),
+            password: String::new(),
+            level: 1,
+            encrypt_headers: false,
+            solid: false,
+            volume_size_mb: 0,
+            task_id: format!("sample-{}", std::process::id()),
+        };
+        let rep = Arc::new(ProgressReporter::for_test(&req.task_id, "compress", 0, Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let ok = engine::compress_files(&req, rep).is_ok() && tmp_out.is_file();
+        if ok {
+            if std::fs::rename(&tmp_out, &dest).is_err() {
+                let _ = std::fs::copy(&tmp_out, &dest);
+                let _ = std::fs::remove_file(&tmp_out);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_out);
+        }
+        ok
+    } else {
+        false
+    };
+    let _ = std::fs::remove_file(&src_path);
+    if !compressed_ok {
+        // Fallback: valid empty ZIP for zip containers, otherwise small binary file
+        if matches!(clean_ext.as_str(), ".zip" | ".zipx" | ".jar" | ".apk" | ".epub" | ".xpi") {
+            std::fs::write(&dest, b"PK                    ")?;
+        } else {
+            std::fs::write(&dest, &content)?;
+        }
+    }
+    Ok(dest)
+}
+
+#[tauri::command]
+async fn confirm_defaults_via_openas(
+    exts: Vec<String>,
+    app: AppHandle,
+) -> AppResult<Vec<AssociationStatus>> {
+    let hwnd_main = app
+        .get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0);
+    spawn_heavy(move || {
+        let mut wanted: Vec<String> = Vec::new();
+        for e in exts {
+            let low = if e.starts_with('.') { e.to_ascii_lowercase() } else { format!(".{}", e.to_ascii_lowercase()) };
+            if !wanted.contains(&low) {
+                wanted.push(low);
+            }
+        }
+        for ext in &wanted {
+            // Skip extensions already default to Pakpak according to real system resolution
+            if let Ok(st) = win_assoc::statuses() {
+                if st.iter().any(|r| r.ext.eq_ignore_ascii_case(ext) && r.is_default) {
+                    continue;
+                }
+            }
+            win_assoc::ensure_registered()?;
+            let sample = make_openas_sample(ext)?;
+            let (ok, hproc) = dragout::launch_openas_dialog(hwnd_main, &sample.to_string_lossy())?;
+            if !ok {
+                if hproc != 0 {
+                    crate::win32::close_handle_raw(hproc);
+                }
+                continue;
+            }
+
+            let my_prog = format!("Pakpak{}", ext);
+            // Poll until UserChoice/system default switches to Pakpak OR the dialog process exits (max 120s)
+            for _ in 0..400 {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                if win32::effective_prog_id(ext).eq_ignore_ascii_case(&my_prog) {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    break;
+                }
+                if hproc != 0 && crate::win32::handle_signaled(hproc) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    break;
+                }
+            }
+            if hproc != 0 {
+                crate::win32::close_handle_raw(hproc);
+            }
+        }
+        win32::notify_assoc_changed();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        win_assoc::statuses()
+    })
+    .await
+}
+
+#[tauri::command]
 fn open_windows_default_apps() -> AppResult<()> {
     win_assoc::open_windows_default_apps_settings()
 }
@@ -652,12 +804,9 @@ async fn prepare_archive_drag(
                 return Err(e);
             }
         };
-        use base64::Engine as _;
-        let icon_b64 = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../icons/32x32.png") as &[u8]);
         Ok(types::DragPrepareResult {
             staging_dir: staging.to_string_lossy().to_string(),
             items: items.into_iter().map(|p| p.to_string_lossy().to_string()).collect(),
-            icon_base64: icon_b64,
         })
     })
     .await
@@ -705,8 +854,7 @@ pub fn run() {
         .manage(Arc::new(TaskRegistry::new()))
         .manage(Arc::new(OffscreenStateHolder(off_cfg)))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_drag::init());
+        .plugin(tauri_plugin_opener::init());
 
     if !off_enabled {
         // Single-instance forwarding (offscreen instances run independently and never focus user windows)
@@ -829,6 +977,8 @@ pub fn run() {
             apply_context_menu,
             prepare_archive_drag,
             cleanup_archive_drag,
+            start_native_drag,
+            confirm_defaults_via_openas,
         ]);
 
     let mut ctx = tauri::generate_context!();
@@ -913,6 +1063,16 @@ mod launch_tests {
             "",
         );
         assert_eq!(a5, vec![PendingAction { action: "open".into(), path: f1.to_string_lossy().to_string() }]);
+    }
+
+    #[test]
+    fn openas_sample_zip_is_valid_archive_pakpak_can_open() {
+        let p = super::make_openas_sample(".zip").unwrap();
+        assert!(p.is_file() && p.extension().map(|e| e == "zip").unwrap_or(false));
+        let store = crate::engine::SessionStore::new();
+        let v = crate::engine::open_archive_session(&store, &p.to_string_lossy(), None, "auto")
+            .expect("generated sample zip must be a valid archive");
+        assert!(v.entries.iter().any(|e| !e.is_dir && e.name.ends_with(".txt")), "sample zip should contain readable txt file");
     }
 }
 

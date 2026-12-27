@@ -600,6 +600,11 @@ fn uninstall_cleanup_and_reregistration_roundtrip() {
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let zip_before = read_zip_registry_default();
+    let zip_hkcu_path = r"Software\Classes\.zip";
+    let orig_zip_hkcu_default: Option<String> = hkcu
+        .open_subkey_with_flags(zip_hkcu_path, KEY_READ)
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok());
 
     let result: pakpak_lib::errors::AppResult<()> = (|| {
         // Ensure baseline registered state so roundtrip is deterministic
@@ -622,8 +627,8 @@ fn uninstall_cleanup_and_reregistration_roundtrip() {
         if let Ok(ra) = hkcu.open_subkey_with_flags(r"Software\RegisteredApplications", KEY_READ) {
             assert!(ra.get_value::<String, _>("Pakpak").is_err());
         }
-        // Never touches other apps' defaults
-        assert_eq!(read_zip_registry_default(), zip_before);
+        // After uninstall cleanup Pakpak must no longer be the effective handler for .zip
+        assert_ne!(win32::effective_prog_id(".zip"), "Pakpak.zip", "Pakpak must be removed as .zip handler after uninstall cleanup");
 
         // Re-registering restores our non-default OpenWith/ProgID/Capabilities footprint cleanly
         win_assoc::ensure_registered()?;
@@ -632,10 +637,16 @@ fn uninstall_cleanup_and_reregistration_roundtrip() {
         Ok(())
     })();
 
-    // Always restore standard non-context-menu startup footprint
+    // Always restore standard non-context-menu startup footprint and exact original HKCU .zip default string
     let _ = shell_menu::unregister_all();
     let _ = win_assoc::ensure_registered();
-    assert_eq!(read_zip_registry_default(), zip_before);
+    if let Ok((k, _)) = hkcu.create_subkey(zip_hkcu_path) {
+        let _ = k.delete_value("");
+        if let Some(v) = &orig_zip_hkcu_default {
+            let _ = k.set_value("", v);
+        }
+    }
+    assert_eq!(read_zip_registry_default(), zip_before, "HKCU .zip default must be restored identically after test");
     result.unwrap();
 }
 
@@ -692,4 +703,43 @@ fn archive_drag_out_extracts_selected_files_and_folders_without_duplicates() {
     // 3. Empty selection must be rejected cleanly and staging cleaned up by caller
     let st3 = tmp.path().join("staging-3");
     assert!(pakpak_lib::engine::extract_for_drag(&store, &view.session_id, &[], None, &st3).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn drag_preview_bitmap_is_accepted_by_idragsourcehelper_without_running_dodragdrop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f1 = tmp.path().join("first_doc.txt");
+    let f2 = tmp.path().join("second_doc.txt");
+    std::fs::write(&f1, b"Pakpak drag image test one").unwrap();
+    std::fs::write(&f2, b"Pakpak drag image test two").unwrap();
+
+    let paths = vec![f1.to_string_lossy().to_string(), f2.to_string_lossy().to_string()];
+    // Pure preview composition check
+    let layer = pakpak_lib::dragout::BgraImage {
+        w: 8, h: 8, data: vec![128u8; 8 * 8 * 4],
+    };
+    // Ensure alpha byte = 255 for opaque test pixels
+    let mut layer = layer;
+    for px in layer.data.chunks_exact_mut(4) { px[3] = 255; }
+    let preview = pakpak_lib::dragout::compose_drag_preview(&[layer], 2);
+    assert!(preview.data.chunks_exact(4).filter(|p| p[3] > 0).count() > 500);
+
+    // Real shell IDataObject + IDragSourceHelper::InitializeFromBitmap check (never calls DoDragDrop)
+    let (ok_init, ok_dib, non_transparent) = pakpak_lib::dragout::test_initialize_drag_image(&paths);
+    assert!(ok_dib, "DIB section creation failed");
+    assert!(non_transparent > 1000, "preview bitmap should have plenty of opaque pixels, got {non_transparent}");
+    assert!(ok_init, "IDragSourceHelper::InitializeFromBitmap must succeed with our 32bpp DIB preview so cursor shows icon stack");
+}
+
+#[cfg(windows)]
+#[test]
+fn statuses_reflect_real_system_resolution_not_just_hkcu_string() {
+    // Read-only check against whatever is currently in registry for .zip:
+    let st = pakpak_lib::win_assoc::statuses().unwrap();
+    let zip_row = st.iter().find(|r| r.ext == ".zip").unwrap();
+    let eff = pakpak_lib::win32::effective_prog_id(".zip");
+    if !eff.is_empty() && !eff.eq_ignore_ascii_case("Pakpak.zip") {
+        assert!(!zip_row.is_default, ".zip resolves to {} in Windows, so is_default must be false (not falsely report Pakpak)", eff);
+    }
 }

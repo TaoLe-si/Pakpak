@@ -285,7 +285,6 @@ pub struct ContextMenuStatus {
 pub struct DragPrepareResult {
     pub staging_dir: String,
     pub items: Vec<String>,
-    pub icon_base64: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

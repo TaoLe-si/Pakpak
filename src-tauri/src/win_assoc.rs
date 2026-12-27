@@ -213,6 +213,21 @@ fn explicit_default_progid<'a>(user_choice: &'a str, classes_default: &'a str) -
     }
 }
 
+/// True only when BOTH the explicit association record AND the Windows shell's actual
+/// resolver (`AssocQueryStringW`, i.e. what double-click launches) agree on Pakpak.
+///
+/// Why dual-check: Windows 10/11 hash protection silently ignores un-hashed HKCU writes for
+/// protected extensions like `.zip` (`HKCU\Software\Classes\.zip` = `Pakpak.zip` while
+/// `AssocQueryStringW` and Explorer still open `WinRAR.ZIP`). Trusting HKCU alone would
+/// falsely show "默认：Pakpak" while double-click still opens WinRAR.
+fn resolve_is_default(user_choice: &str, classes_default: &str, effective_progid: &str, my_prog: &str) -> bool {
+    if !resolve_explicit_default(user_choice, classes_default, my_prog) {
+        return false;
+    }
+    let eff = effective_progid.trim();
+    eff.is_empty() || eff.eq_ignore_ascii_case(my_prog)
+}
+
 #[cfg(windows)]
 pub fn statuses() -> AppResult<Vec<AssociationStatus>> {
     let specs = association_specs();
@@ -222,7 +237,8 @@ pub fn statuses() -> AppResult<Vec<AssociationStatus>> {
         let user_choice = read_user_choice(spec.ext);
         let classes_def = read_classes_default(spec.ext);
         let chosen_explicit = explicit_default_progid(&user_choice, &classes_def);
-        let is_default = resolve_explicit_default(&user_choice, &classes_def, &my_prog);
+        let effective = win32::effective_prog_id(spec.ext);
+        let is_default = resolve_is_default(&user_choice, &classes_def, &effective, &my_prog);
         let associated = is_default
             || classes_def.eq_ignore_ascii_case(&my_prog)
             || RegKey::predef(HKEY_CURRENT_USER)
@@ -233,11 +249,14 @@ pub fn statuses() -> AppResult<Vec<AssociationStatus>> {
                 .ok()
                 .map(|k| k.get_raw_value(&my_prog).is_ok())
                 .unwrap_or(false);
-        // For non-default rows only report the real explicit default handler name.
-        // If the extension has no default program (and Pakpak is merely an "Open with" candidate),
-        // leave current_handler empty so the UI can say "已在“打开方式”中" instead of implying Pakpak is default.
         let current_handler = if is_default {
             friendly_name_for_progid(&my_prog)
+        } else if !effective.trim().is_empty() && !effective.eq_ignore_ascii_case(&my_prog) {
+            // What double-click would really open right now (e.g. WinRAR)
+            friendly_name_for_progid(effective.trim())
+        } else if !effective.trim().is_empty() && effective.eq_ignore_ascii_case(&my_prog) {
+            // Only reached via OpenWithProgids fallback, not real default -> show candidate status
+            String::new()
         } else if !chosen_explicit.is_empty() {
             friendly_name_for_progid(chosen_explicit)
         } else {
@@ -470,5 +489,20 @@ mod tests {
         // Stale HKCU Classes default pointing to Pakpak must NOT count as default if Explorer UserChoice picks WinRAR.
         assert!(!resolve_explicit_default("WinRAR.ZIP", "Pakpak.zip", &prog));
         assert!(!resolve_explicit_default("", "WinRAR.ZIP", &prog));
+    }
+
+    #[test]
+    fn default_requires_real_shell_resolution_too() {
+        use super::resolve_is_default;
+        // The exact failure user reported: HKCU written to Pakpak.zip, but Windows resolver still WinRAR.ZIP
+        assert!(!resolve_is_default("", "Pakpak.zip", "WinRAR.ZIP", "Pakpak.zip"));
+        // Unprotected extension where HKCU write really works end-to-end
+        assert!(resolve_is_default("", "Pakpak.cpio", "Pakpak.cpio", "Pakpak.cpio"));
+        // Candidate-only via OpenWithProgids fallback: explicit empty, effective Pakpak -> NOT default
+        assert!(!resolve_is_default("", "", "Pakpak.epub", "Pakpak.epub"));
+        // Official UserChoice hash set via system UI -> default
+        assert!(resolve_is_default("Pakpak.zip", "WinRAR.ZIP", "Pakpak.zip", "Pakpak.zip"));
+        // AssocQueryString failed (empty) but explicit HKCU/UserChoice points to Pakpak -> accept
+        assert!(resolve_is_default("", "Pakpak.xz", "", "Pakpak.xz"));
     }
 }

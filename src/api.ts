@@ -1,4 +1,4 @@
-import { invoke, Channel } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
@@ -121,25 +121,10 @@ export const api = {
     invoke<DragPrepareResult>("prepare_archive_drag", { sessionId, selectedPaths, password, taskId }),
   cleanupArchiveDrag: (stagingDir: string) =>
     invoke<boolean>("cleanup_archive_drag", { stagingDir }),
-  /** Starts native OS drag (CF_HDROP) via tauri-plugin-drag. Resolves after drop/cancel. */
-  startDragFiles: async (items: string[], iconBase64: string): Promise<string> => {
-    const channel = new Channel<{ result: string; cursorPos: { x: number; y: number } }>();
-    const dropResult = new Promise<string>((resolve) => {
-      channel.onmessage = (msg) => resolve(msg?.result || "Cancel");
-    });
-    const invokeDone = invoke<void>("plugin:drag|start_drag", {
-      item: items,
-      image: `data:image/png;base64,${iconBase64}`,
-      options: { mode: "copy" },
-      onEvent: channel,
-    });
-    await invokeDone;
-    // `on_drop_callback` runs synchronously before the command returns; guard with a short timeout anyway.
-    return Promise.race([
-      dropResult,
-      new Promise<string>((resolve) => window.setTimeout(() => resolve("Dropped"), 3000)),
-    ]);
-  },
+  /** Starts native OS drag with real file-icon preview via our own OLE DoDragDrop implementation. */
+  startDragFiles: (items: string[]) => invoke<string>("start_native_drag", { items }),
+  confirmDefaultViaOpenAs: (exts: string[]) =>
+    invoke<AssociationStatus[]>("confirm_defaults_via_openas", { exts }),
 };
 
 export async function pickArchivesToOpen(): Promise<string[]> {
