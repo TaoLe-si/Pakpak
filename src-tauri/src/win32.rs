@@ -65,6 +65,8 @@ mod imp {
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut WRect) -> i32;
         fn MessageBoxW(hwnd: *mut c_void, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
+        fn ReleaseCapture() -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
     }
 
     #[link(name = "kernel32")]
@@ -276,6 +278,19 @@ mod imp {
         }
     }
 
+    /// Releases mouse capture held by WebView/Chromium so OLE DoDragDrop can track the cursor.
+    pub fn release_capture() {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
+
+    /// Physical left mouse button state (VK_LBUTTON high bit) — used to avoid starting an OLE drag
+    /// after the user already released the button (which would instantly drop at the wrong spot).
+    pub fn is_left_button_down() -> bool {
+        unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
+    }
+
     pub fn close_handle_raw(h: isize) {
         if h != 0 {
             unsafe { let _ = CloseHandle(h as *mut c_void); }
@@ -404,6 +419,8 @@ mod stub {
     pub fn effective_prog_id(_e: &str) -> String {
         String::new()
     }
+    pub fn release_capture() {}
+    pub fn is_left_button_down() -> bool { true }
     pub fn close_handle_raw(_h: isize) {}
     pub fn handle_signaled(_h: isize) -> bool { false }
     pub fn notify_assoc_changed() {}

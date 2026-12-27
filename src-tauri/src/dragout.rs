@@ -1,155 +1,176 @@
-//! Native drag-out (`DoDragDrop`) with deferred `CF_HDROP` delivery and system cursor feedback.
+//! Native drag-out with ZERO pre-extraction: exports standard virtual-file clipboard formats
+//! (`FileGroupDescriptorW` built from archive metadata + `FileContents` streams) and extracts
+//! selected entries ONLY when Explorer requests actual file contents at mouse release (Drop).
 //!
-//! - `DoDragDrop` starts IMMEDIATELY on a dedicated OLE STA thread at drag threshold. Because OLE
-//!   tracks the mouse button from the start, releasing early never triggers a bogus instant drop.
-//! - A background worker extracts selected entries to a private staging dir while emitting real
-//!   `task-progress` events (task card + bottom status bar progress bar update live).
-//! - `DragOutDataObject` serves `CF_HDROP`: when Explorer drops on a target and calls `GetData`,
-//!   it waits on a Condvar for staging extraction (or aborts immediately if cancelled).
-//! - No custom bitmap drag images are drawn — `GiveFeedback` switches the pointer itself to the
-//!   system copy pointer (`OCR_COPY` = 32651, arrow with `+`), restoring arrow on end.
+//! - Hovering over a folder (DragEnter/DragOver) only reads descriptors — no extraction happens.
+//! - Cancelling a drag (Esc / dropping on an invalid target) never calls `GetData(FileContents)`
+//!   and therefore extracts nothing at all.
+//! - On drop, the first `GetData(FileContents)` extracts selected entries once to a private
+//!   staging dir (with real progress events) and then serves disk-backed `IStream`s via
+//!   `SHCreateStreamOnFileW` for every requested file. Explorer creates folders/files from the
+//!   descriptor list and copies the streams into the destination folder.
+//! - `DoDragDrop` MUST run on the UI thread; `ReleaseCapture()` is called right before it so
+//!   WebView/Chromium mouse capture does not interfere with OLE mouse tracking.
+//! - Pointer feedback uses native OLE `DRAGDROP_S_USEDEFAULTCURSORS`; no drag bitmap is drawn.
+//! - `SHCreateDataObject(NULL, ...)` crashes inside shell32 and is NEVER used.
 
+use crate::errors::{ApiError, AppResult};
+use crate::util::ProgressReporter;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
-pub struct StageInner {
-    pub finished: bool,
-    pub success: bool,
-    pub items: Vec<PathBuf>,
+#[cfg(windows)]
+use crate::engine::SessionStore;
+
+#[derive(Debug, Clone)]
+pub struct DropDescriptor {
+    /// Relative path inside the drop (e.g. `docs\sub\data.bin`), shown to Explorer in the virtual file list.
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ts: i64,
+    /// Archive entry path for files (used to locate the staged file after on-drop extraction).
+    pub entry_path: Option<String>,
 }
 
-pub struct DragStageShared {
-    pub mu: Mutex<StageInner>,
-    pub cv: Condvar,
-    pub cancel: Arc<AtomicBool>,
+pub struct DropOnDemandState {
+    #[cfg(windows)]
+    pub ss: Arc<SessionStore>,
+    #[cfg(windows)]
+    pub session_id: String,
+    #[cfg(windows)]
+    pub selected: Vec<String>,
+    #[cfg(windows)]
+    pub password: Option<String>,
+    pub staging_dir: PathBuf,
+    pub reporter: Arc<ProgressReporter>,
+    pub descriptors: Vec<DropDescriptor>,
+    pub result: Mutex<Option<Result<Vec<PathBuf>, (String, String)>>>,
 }
 
-pub fn new_drag_stage_shared(cancel: Arc<AtomicBool>) -> Arc<DragStageShared> {
-    Arc::new(DragStageShared {
-        mu: Mutex::new(StageInner { finished: false, success: false, items: Vec::new() }),
-        cv: Condvar::new(),
-        cancel,
-    })
-}
-
-pub fn complete_drag_stage(shared: &DragStageShared, ok_items: Option<Vec<PathBuf>>) {
-    if let Ok(mut g) = shared.mu.lock() {
-        if !g.finished {
-            match ok_items {
-                Some(items) if !items.is_empty() => {
-                    g.items = items;
-                    g.success = true;
-                }
-                _ => {
-                    g.success = false;
-                }
+#[cfg(windows)]
+pub fn new_drop_state(
+    ss: Arc<SessionStore>,
+    session_id: String,
+    selected: Vec<String>,
+    password: Option<String>,
+    staging_dir: PathBuf,
+    reporter: Arc<ProgressReporter>,
+) -> AppResult<Arc<DropOnDemandState>> {
+    let session = ss.get(&session_id)?;
+    let mut descriptors: Vec<DropDescriptor> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for sel in &selected {
+        let sel_clean = sel.trim_matches('/');
+        let parent = sel_clean.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        for e in &session.entries {
+            let matches = e.path == sel_clean || e.path.starts_with(&format!("{sel_clean}/"));
+            if !matches {
+                continue;
             }
-            g.finished = true;
-        }
-        shared.cv.notify_all();
-    }
-}
-
-pub fn abort_drag_stage(shared: &DragStageShared) {
-    if let Ok(mut g) = shared.mu.lock() {
-        if !g.finished {
-            g.success = false;
-            g.finished = true;
-        }
-        shared.cv.notify_all();
-    }
-}
-
-/// Pure-Rust wait (cross-platform, testable without COM or UI). Returns Some(items) only if
-/// extraction completed successfully and was not cancelled.
-pub fn wait_for_stage_items(shared: &DragStageShared, timeout_ms: u64) -> Option<Vec<PathBuf>> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut g = shared.mu.lock().ok()?;
-    loop {
-        if g.finished {
-            if g.success && !g.items.is_empty() {
-                return Some(g.items.clone());
+            let rel = if parent.is_empty() {
+                e.path.as_str()
+            } else {
+                e.path.strip_prefix(&format!("{parent}/")).unwrap_or(&e.path)
+            };
+            let name = rel.replace('/', "\\");
+            let key = name.to_ascii_lowercase();
+            if seen.contains(&key) {
+                continue;
             }
-            return None;
+            seen.push(key);
+            descriptors.push(DropDescriptor {
+                name,
+                is_dir: e.is_dir,
+                size: e.size,
+                modified_ts: e.modified_ts,
+                entry_path: if e.is_dir { None } else { Some(e.path.clone()) },
+            });
         }
-        if shared.cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        let remaining = (deadline - now).min(Duration::from_millis(150));
-        let (guard, _) = shared.cv.wait_timeout(g, remaining).ok()?;
-        g = guard;
     }
+    if descriptors.is_empty() {
+        return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的文件"));
+    }
+    Ok(Arc::new(DropOnDemandState {
+        ss,
+        session_id,
+        selected: selected.to_vec(),
+        password,
+        staging_dir,
+        reporter,
+        descriptors,
+        result: Mutex::new(None),
+    }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn stage_wait_blocks_until_worker_finishes_then_returns_items() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let shared = new_drag_stage_shared(cancel);
-        let s2 = shared.clone();
-        let h = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
-            complete_drag_stage(&s2, Some(vec![PathBuf::from("C:/tmp/a.txt"), PathBuf::from("C:/tmp/docs")]));
-        });
-        let got = wait_for_stage_items(&shared, 3000).expect("should return staged items");
-        assert_eq!(got.len(), 2);
-        h.join().unwrap();
+impl DropOnDemandState {
+    pub fn cached_result(&self) -> Option<Result<Vec<PathBuf>, (String, String)>> {
+        let g = match self.result.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.clone()
     }
 
-    #[test]
-    fn stage_wait_aborts_immediately_on_cancel_or_failure() {
-        let cancel = Arc::new(AtomicBool::new(true));
-        let shared = new_drag_stage_shared(cancel);
-        let t0 = Instant::now();
-        assert!(wait_for_stage_items(&shared, 30_000).is_none());
-        assert!(t0.elapsed().as_millis() < 1000, "cancel must not block waiter");
-
-        let cancel2 = Arc::new(AtomicBool::new(false));
-        let shared2 = new_drag_stage_shared(cancel2);
-        complete_drag_stage(&shared2, None);
-        assert!(wait_for_stage_items(&shared2, 1000).is_none());
+    #[cfg(windows)]
+    fn extract_once(&self) -> Result<Vec<PathBuf>, (String, String)> {
+        let mut guard = match self.result.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(r) = guard.as_ref() {
+            return r.clone();
+        }
+        let r = crate::engine::extract_for_drag_with_reporter(
+            &self.ss,
+            &self.session_id,
+            &self.selected,
+            self.password.clone(),
+            &self.staging_dir,
+            self.reporter.clone(),
+        )
+        .map_err(|e| (e.code.clone(), e.message.clone()));
+        *guard = Some(r.clone());
+        r
     }
 }
 
 #[cfg(windows)]
 mod win {
-    use super::{wait_for_stage_items, DragStageShared};
+    use super::{DropDescriptor, DropOnDemandState};
     use crate::errors::{ApiError, AppResult};
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use windows::core::*;
     use windows::Win32::Foundation::{
         BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-        E_NOTIMPL, GlobalFree, HGLOBAL, HINSTANCE, OLE_E_ADVISENOTSUPPORTED, S_OK,
+        DV_E_LINDEX, E_NOTIMPL, FILETIME, GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_OK,
     };
     use windows::Win32::System::Com::{
-        IDataObject, IDataObject_Impl, IAdviseSink, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
-        FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL, DVASPECT_CONTENT,
+        IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl,
+        IEnumSTATDATA, IStream, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+        TYMED_ISTREAM,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
     use windows::Win32::System::Ole::{
-        DoDragDrop, OleInitialize, OleUninitialize, IDropSource, IDropSource_Impl, CF_HDROP,
-        DROPEFFECT, DROPEFFECT_COPY,
+        DoDragDrop, OleInitialize, OleUninitialize, IDropSource, IDropSource_Impl, DROPEFFECT,
+        DROPEFFECT_COPY,
     };
     use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
     use windows::Win32::UI::Shell::{
-        DragQueryFileW, HDROP, ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_INVOKEIDLIST,
-        SEE_MASK_NOCLOSEPROCESS, DROPFILES,
+        ShellExecuteExW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_WRITESTIME, FILEDESCRIPTORW,
+        SEE_MASK_INVOKEIDLIST, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHCreateMemStream,
+        SHCreateStreamOnFileW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor, IDC_ARROW, SW_NORMAL};
+    use windows::Win32::UI::WindowsAndMessaging::SW_NORMAL;
 
-    // Standard system OLE copy cursor resource (OCR_COPY = 32651, arrow with "+" badge)
-    const IDC_COPY_PTR: PCWSTR = PCWSTR(32651usize as *const u16);
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(lpsz_format: PCWSTR) -> u32;
+    }
+
     const S_FALSE_HRESULT: HRESULT = HRESULT(1);
     const E_FAIL_HRESULT: HRESULT = HRESULT(-2147467259i32);
 
@@ -168,20 +189,34 @@ mod win {
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
     }
 
-    unsafe fn set_copy_pointer() {
-        if let Ok(cur) = LoadCursorW(HINSTANCE::default(), IDC_COPY_PTR) {
-            let _ = SetCursor(cur);
-        }
+    fn register_clipboard_format(name: &str) -> u16 {
+        let w = wide_null(name);
+        unsafe { RegisterClipboardFormatW(PCWSTR(w.as_ptr())) as u16 }
     }
 
-    unsafe fn set_arrow_pointer() {
-        if let Ok(cur) = LoadCursorW(HINSTANCE::default(), IDC_ARROW) {
-            let _ = SetCursor(cur);
+    pub fn cf_filedescriptor() -> u16 {
+        static V: OnceLock<u16> = OnceLock::new();
+        *V.get_or_init(|| register_clipboard_format("FileGroupDescriptorW"))
+    }
+
+    pub fn cf_filecontents() -> u16 {
+        static V: OnceLock<u16> = OnceLock::new();
+        *V.get_or_init(|| register_clipboard_format("FileContents"))
+    }
+
+    fn unix_to_filetime(ts: i64) -> FILETIME {
+        if ts <= 0 {
+            return FILETIME::default();
+        }
+        let ticks = ((ts + 11_644_473_600i64).max(0) as u64).saturating_mul(10_000_000);
+        FILETIME {
+            dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
         }
     }
 
     #[implement(IDropSource)]
-    pub struct PakDropSource;
+    struct PakDropSource;
 
     impl IDropSource_Impl for PakDropSource {
         fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
@@ -194,23 +229,22 @@ mod win {
             }
         }
 
-        fn GiveFeedback(&self, dweffect: DROPEFFECT) -> HRESULT {
-            unsafe {
-                let cursor_pcw = if (dweffect.0 & DROPEFFECT_COPY.0) != 0 { IDC_COPY_PTR } else { IDC_ARROW };
-                match LoadCursorW(HINSTANCE::default(), cursor_pcw) {
-                    Ok(cur) => {
-                        let _ = SetCursor(cur);
-                        S_OK
-                    }
-                    Err(_) => DRAGDROP_S_USEDEFAULTCURSORS,
-                }
-            }
+        fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
+            // Native OLE pointer feedback (standard copy/move drag cursor); no custom bitmap.
+            DRAGDROP_S_USEDEFAULTCURSORS
         }
     }
 
-    fn cf_hdrop_format() -> FORMATETC {
+    struct OleGuard;
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            unsafe { OleUninitialize() };
+        }
+    }
+
+    fn descriptor_format() -> FORMATETC {
         FORMATETC {
-            cfFormat: CF_HDROP.0,
+            cfFormat: cf_filedescriptor(),
             ptd: std::ptr::null_mut(),
             dwAspect: DVASPECT_CONTENT.0,
             lindex: -1,
@@ -218,35 +252,33 @@ mod win {
         }
     }
 
-    fn is_cfhdrop_supported(pformatetc: *const FORMATETC) -> bool {
-        unsafe {
-            if let Some(fe) = pformatetc.as_ref() {
-                fe.cfFormat == CF_HDROP.0
-                    && fe.dwAspect == DVASPECT_CONTENT.0
-                    && fe.tymed == (TYMED_HGLOBAL.0 as u32)
-            } else {
-                false
-            }
+    fn contents_format() -> FORMATETC {
+        FORMATETC {
+            cfFormat: cf_filecontents(),
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_ISTREAM.0 as u32,
         }
     }
 
     #[implement(IEnumFORMATETC)]
-    struct HDropFormatEnum {
+    struct VirtualFormatEnum {
         idx: Mutex<usize>,
     }
 
-    impl HDropFormatEnum {
+    impl VirtualFormatEnum {
         fn new_at(pos: usize) -> Self {
             Self { idx: Mutex::new(pos) }
         }
         fn clone_self(&self) -> IEnumFORMATETC {
             let cur = self.idx.lock().map(|g| *g).unwrap_or(0);
-            let e: IEnumFORMATETC = HDropFormatEnum::new_at(cur).into();
+            let e: IEnumFORMATETC = VirtualFormatEnum::new_at(cur).into();
             e
         }
     }
 
-    impl IEnumFORMATETC_Impl for HDropFormatEnum {
+    impl IEnumFORMATETC_Impl for VirtualFormatEnum {
         fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> windows::core::Result<()> {
             if rgelt.is_null() || celt == 0 {
                 if !pceltfetched.is_null() {
@@ -254,15 +286,17 @@ mod win {
                 }
                 return Err(hr_err(S_FALSE_HRESULT));
             }
+            let formats = [descriptor_format(), contents_format()];
             let mut idx = self.idx.lock().map_err(|_| hr_err(E_FAIL_HRESULT))?;
             let mut fetched = 0u32;
             for i in 0..celt {
-                if *idx == 0 {
-                    unsafe { *rgelt.add(i as usize) = cf_hdrop_format() };
-                    *idx += 1;
+                let pos = *idx + i as usize;
+                if pos < formats.len() {
+                    unsafe { *rgelt.add(i as usize) = formats[pos] };
                     fetched += 1;
                 }
             }
+            *idx += fetched as usize;
             if !pceltfetched.is_null() {
                 unsafe { *pceltfetched = fetched };
             }
@@ -272,8 +306,8 @@ mod win {
         fn Skip(&self, celt: u32) -> windows::core::Result<()> {
             let mut idx = self.idx.lock().map_err(|_| hr_err(E_FAIL_HRESULT))?;
             let target = (*idx).saturating_add(celt as usize);
-            *idx = target.min(1);
-            if target <= 1 { Ok(()) } else { Err(hr_err(S_FALSE_HRESULT)) }
+            *idx = target.min(2);
+            if target <= 2 { Ok(()) } else { Err(hr_err(S_FALSE_HRESULT)) }
         }
 
         fn Reset(&self) -> windows::core::Result<()> {
@@ -288,32 +322,36 @@ mod win {
         }
     }
 
-    pub fn build_cfhdrop_hglobal(paths: &[PathBuf]) -> windows::core::Result<HGLOBAL> {
-        if paths.is_empty() {
+    pub fn build_filedescriptor_hglobal(descs: &[DropDescriptor]) -> windows::core::Result<HGLOBAL> {
+        if descs.is_empty() {
             return Err(hr_err(DV_E_FORMATETC));
         }
-        let mut wide: Vec<u16> = Vec::new();
-        for p in paths {
-            let s = clean_path_str(p);
-            wide.extend(s.encode_utf16());
-            wide.push(0);
-        }
-        wide.push(0);
-
-        let header_size = std::mem::size_of::<DROPFILES>();
-        let total = header_size + wide.len() * 2;
+        let item_size = std::mem::size_of::<FILEDESCRIPTORW>();
+        // FILEGROUPDESCRIPTORW = { UINT cItems; FILEDESCRIPTORW fgd[1]; } -> 4-byte count prefix!
+        let total = 4 + item_size * descs.len();
         unsafe {
-            let hg = GlobalAlloc(GMEM_MOVEABLE, total)?;
-            let ptr = GlobalLock(hg);
-            if ptr.is_null() {
+            let hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total)?;
+            let base = GlobalLock(hg);
+            if base.is_null() {
                 let _ = GlobalFree(hg);
                 return Err(hr_err(DV_E_FORMATETC));
             }
-            let hdr = ptr as *mut DROPFILES;
-            std::ptr::write_bytes(hdr, 0, 1);
-            (*hdr).pFiles = header_size as u32;
-            (*hdr).fWide = BOOL(1);
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), (ptr as *mut u8).add(header_size) as *mut u16, wide.len());
+            std::ptr::write(base as *mut u32, descs.len() as u32);
+            let items_base = (base as *mut u8).add(4);
+            for (i, d) in descs.iter().enumerate() {
+                let mut fd: FILEDESCRIPTORW = std::mem::zeroed();
+                fd.dwFlags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_WRITESTIME.0 | FD_PROGRESSUI.0) as u32;
+                fd.dwFileAttributes = if d.is_dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { FILE_ATTRIBUTE_NORMAL.0 };
+                fd.ftLastWriteTime = unix_to_filetime(d.modified_ts);
+                let sz = if d.is_dir { 0 } else { d.size };
+                fd.nFileSizeHigh = (sz >> 32) as u32;
+                fd.nFileSizeLow = (sz & 0xFFFF_FFFF) as u32;
+                let units: Vec<u16> = d.name.encode_utf16().take(259).collect();
+                for (j, u) in units.iter().enumerate() {
+                    fd.cFileName[j] = *u;
+                }
+                std::ptr::write(items_base.add(i * item_size) as *mut FILEDESCRIPTORW, fd);
+            }
             let _ = GlobalUnlock(hg);
             Ok(hg)
         }
@@ -353,31 +391,72 @@ mod win {
     }
 
     #[implement(IDataObject)]
-    pub struct DragOutDataObject {
-        pub shared: Arc<DragStageShared>,
-        pub stored: Mutex<Vec<(u16, Vec<u8>)>>, // pure-Rust SetData property storage (NO SHCreateDataObject!)
+    pub struct DropDataObject {
+        pub state: Arc<DropOnDemandState>,
+        pub stored: Mutex<Vec<(u16, Vec<u8>)>>,
     }
 
-    impl IDataObject_Impl for DragOutDataObject {
+    impl IDataObject_Impl for DropDataObject {
         fn GetData(&self, pformatetc: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
             unsafe {
                 if pformatetc.is_null() {
                     return Err(hr_err(DV_E_FORMATETC));
                 }
-                if is_cfhdrop_supported(pformatetc) {
-                    let items = wait_for_stage_items(&self.shared, 300_000)
-                        .ok_or_else(|| hr_err(DV_E_FORMATETC))?;
-                    let hg = build_cfhdrop_hglobal(&items)?;
+                let fe = *pformatetc;
+                if fe.cfFormat == cf_filedescriptor()
+                    && fe.dwAspect == DVASPECT_CONTENT.0
+                    && (fe.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+                {
+                    // Metadata only — NEVER extracts anything.
+                    let hg = build_filedescriptor_hglobal(&self.state.descriptors)?;
                     return Ok(STGMEDIUM {
                         tymed: TYMED_HGLOBAL.0 as u32,
                         u: STGMEDIUM_0 { hGlobal: hg },
                         pUnkForRelease: std::mem::ManuallyDrop::new(None),
                     });
                 }
-                // Serve previously SetData stored formats from our own pure-Rust map
-                if (*pformatetc).tymed == (TYMED_HGLOBAL.0 as u32) {
+                if fe.cfFormat == cf_filecontents()
+                    && fe.dwAspect == DVASPECT_CONTENT.0
+                    && (fe.tymed & (TYMED_ISTREAM.0 as u32)) != 0
+                {
+                    // Frame content request: THIS only happens when the user drops on a real target.
+                    // Note: Explorer passes a combined mask (H GLOBAL|ISTREAM|ISTORAGE = 13); we may
+                    // choose any medium in the mask and return TYMED_ISTREAM.
+                    if fe.lindex < 0 {
+                        return Err(hr_err(DV_E_LINDEX));
+                    }
+                    let idx = fe.lindex as usize;
+                    let desc = self.state.descriptors.get(idx).ok_or_else(|| hr_err(DV_E_LINDEX))?;
+                    if desc.is_dir {
+                        // Directory entries carry no data stream; satisfy callers with an empty stream.
+                        if let Some(empty) = SHCreateMemStream(Some(&[])) {
+                            return Ok(STGMEDIUM {
+                                tymed: TYMED_ISTREAM.0 as u32,
+                                u: STGMEDIUM_0 { pstm: std::mem::ManuallyDrop::new(Some(empty)) },
+                                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                            });
+                        }
+                        return Err(hr_err(DV_E_FORMATETC));
+                    }
+                    // First FileContents request at drop triggers the single on-demand extraction.
+                    self.state.extract_once().map_err(|_| hr_err(DV_E_FORMATETC))?;
+                    let entry_path = desc.entry_path.as_deref().ok_or_else(|| hr_err(DV_E_FORMATETC))?;
+                    let rel = crate::util::sanitize_relative_path(entry_path).ok_or_else(|| hr_err(DV_E_FORMATETC))?;
+                    let file_path = self.state.staging_dir.join(rel);
+                    let clean = clean_path_str(&file_path);
+                    let wide = wide_null(&clean);
+                    let stream: IStream = SHCreateStreamOnFileW(PCWSTR(wide.as_ptr()), 0 /* STGM_READ */)
+                        .map_err(|_| hr_err(DV_E_FORMATETC))?;
+                    return Ok(STGMEDIUM {
+                        tymed: TYMED_ISTREAM.0 as u32,
+                        u: STGMEDIUM_0 { pstm: std::mem::ManuallyDrop::new(Some(stream)) },
+                        pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                    });
+                }
+                // Serve any SetData-stored HGLOBAL formats (pure-Rust map; never SHCreateDataObject).
+                if fe.tymed == (TYMED_HGLOBAL.0 as u32) {
                     if let Ok(map) = self.stored.lock() {
-                        if let Some((_, bytes)) = map.iter().find(|(cf, _)| *cf == (*pformatetc).cfFormat) {
+                        if let Some((_, bytes)) = map.iter().find(|(cf, _)| *cf == fe.cfFormat) {
                             let hg = vec_to_hglobal(bytes)?;
                             return Ok(STGMEDIUM {
                                 tymed: TYMED_HGLOBAL.0 as u32,
@@ -400,12 +479,29 @@ mod win {
                 if pformatetc.is_null() {
                     return DV_E_FORMATETC;
                 }
-                if is_cfhdrop_supported(pformatetc) {
+                let fe = *pformatetc;
+                if fe.cfFormat == cf_filedescriptor()
+                    && fe.dwAspect == DVASPECT_CONTENT.0
+                    && (fe.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+                {
                     return S_OK;
                 }
-                if (*pformatetc).tymed == (TYMED_HGLOBAL.0 as u32) {
+                if fe.cfFormat == cf_filecontents()
+                    && fe.dwAspect == DVASPECT_CONTENT.0
+                    && (fe.tymed & (TYMED_ISTREAM.0 as u32)) != 0
+                {
+                    if fe.lindex < 0 {
+                        return S_OK;
+                    }
+                    return match self.state.descriptors.get(fe.lindex as usize) {
+                        Some(d) if !d.is_dir => S_OK,
+                        Some(_) => DV_E_LINDEX,
+                        None => DV_E_LINDEX,
+                    };
+                }
+                if fe.tymed == (TYMED_HGLOBAL.0 as u32) {
                     if let Ok(map) = self.stored.lock() {
-                        if map.iter().any(|(cf, _)| *cf == (*pformatetc).cfFormat) {
+                        if map.iter().any(|(cf, _)| *cf == fe.cfFormat) {
                             return S_OK;
                         }
                     }
@@ -415,7 +511,11 @@ mod win {
         }
 
         fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> HRESULT {
-            unsafe { if !pformatetcout.is_null() { (*pformatetcout).ptd = std::ptr::null_mut() } };
+            unsafe {
+                if !pformatetcout.is_null() {
+                    (*pformatetcout).ptd = std::ptr::null_mut();
+                }
+            }
             E_NOTIMPL
         }
 
@@ -441,7 +541,7 @@ mod win {
         }
 
         fn EnumFormatEtc(&self, _dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
-            let e: IEnumFORMATETC = HDropFormatEnum::new_at(0).into();
+            let e: IEnumFORMATETC = VirtualFormatEnum::new_at(0).into();
             Ok(e)
         }
 
@@ -463,44 +563,28 @@ mod win {
         }
     }
 
-    pub fn create_deferred_data_object(shared: Arc<DragStageShared>) -> AppResult<IDataObject> {
-        let obj: IDataObject = DragOutDataObject { shared, stored: Mutex::new(Vec::new()) }.into();
-        Ok(obj)
+    pub fn make_drop_data_object(state: Arc<DropOnDemandState>) -> IDataObject {
+        let obj: IDataObject = DropDataObject { state, stored: Mutex::new(Vec::new()) }.into();
+        obj
     }
 
-    struct CursorGuard;
-    impl Drop for CursorGuard {
-        fn drop(&mut self) {
-            unsafe { set_arrow_pointer() };
-        }
-    }
-
-    /// Runs on a DEDICATED OLE STA thread (never on main window UI thread, never on async pool).
-    struct OleGuard;
-    impl Drop for OleGuard {
-        fn drop(&mut self) {
-            unsafe { OleUninitialize() };
-        }
-    }
-
-    pub fn run_deferred_ole_drag_on_this_thread(shared: Arc<DragStageShared>) -> AppResult<String> {
+    /// Runs the real OLE DoDragDrop with our virtual-file data object.
+    /// MUST run on the UI thread (so OLE has accurate mouse/keyboard state).
+    pub fn run_ole_drag_object(data_object: IDataObject) -> AppResult<String> {
         unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
-        let _ole_guard = OleGuard;       // dropped last
-        let _cursor_guard = CursorGuard; // dropped first -> restores arrow cursor before OleUninitialize
-        let data_object = create_deferred_data_object(shared)?;
+        let _ole_guard = OleGuard;
+        crate::win32::release_capture();
         let ds: IDropSource = PakDropSource.into();
-
-        unsafe { set_copy_pointer() };
-        let mut effect = DROPEFFECT(0);
+        let mut effect = DROPEFFECT_COPY;
         let hr = unsafe { DoDragDrop(&data_object, &ds, DROPEFFECT_COPY, &mut effect) };
-
-        if hr == DRAGDROP_S_DROP {
+        if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_COPY.0) != 0 {
             Ok("Dropped".to_string())
         } else {
             Ok("Cancel".to_string())
         }
     }
 
+    /// Launches Explorer's native Open With dialog (`openas` verb) for one extension.
     pub fn launch_openas_dialog(hwnd_main: isize, file_path: &str) -> AppResult<(bool, isize)> {
         unsafe {
             let verb = wide_null("openas");
@@ -519,28 +603,6 @@ mod win {
         }
     }
 
-    /// Test helper: builds CF_HDROP HGLOBAL and reads it back via DragQueryFileW.
-    #[allow(dead_code)]
-    pub fn test_cfhdrop_roundtrip_paths(paths: &[PathBuf]) -> Vec<String> {
-        unsafe {
-            let hg = match build_cfhdrop_hglobal(paths) {
-                Ok(h) => h,
-                Err(_) => return Vec::new(),
-            };
-            let hd = HDROP(hg.0 as isize);
-            let count = DragQueryFileW(hd, 0xFFFF_FFFF, None);
-            let mut out = Vec::new();
-            for i in 0..count {
-                let mut buf = [0u16; 1024];
-                let n = DragQueryFileW(hd, i, Some(buf.as_mut_slice()));
-                if n > 0 {
-                    out.push(String::from_utf16_lossy(&buf[..n as usize]));
-                }
-            }
-            let _ = GlobalFree(hg);
-            out
-        }
-    }
 }
 
 #[cfg(windows)]

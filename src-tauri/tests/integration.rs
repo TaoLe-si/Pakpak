@@ -707,60 +707,6 @@ fn archive_drag_out_extracts_selected_files_and_folders_without_duplicates() {
 
 #[cfg(windows)]
 #[test]
-fn deferred_cfhdrop_dataobject_delivers_staged_files_and_folders() {
-    let tmp = tempfile::tempdir().unwrap();
-    let f1 = tmp.path().join("a_test.txt");
-    let d1 = tmp.path().join("docs_dir");
-    std::fs::create_dir_all(&d1).unwrap();
-    std::fs::write(&f1, b"hello drag").unwrap();
-    std::fs::write(d1.join("inner.txt"), b"inner").unwrap();
-
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let shared = pakpak_lib::dragout::new_drag_stage_shared(cancel);
-    let items = vec![d1.clone(), f1.clone()];
-    pakpak_lib::dragout::complete_drag_stage(&shared, Some(items.clone()));
-
-    // Verify shared-state wait returns items immediately (no DoDragDrop, zero UI/cursor impact)
-    let waited = pakpak_lib::dragout::wait_for_stage_items(&shared, 1000).expect("completed stage must yield items");
-    assert_eq!(waited.len(), 2);
-
-    // Build real IDataObject from deferred object and read back CF_HDROP via DragQueryFileW helper
-    let dobj = pakpak_lib::dragout::create_deferred_data_object(shared).expect("create deferred data object");
-    let fmt = windows::Win32::System::Com::FORMATETC {
-        cfFormat: 15, // CF_HDROP
-        ptd: std::ptr::null_mut(),
-        dwAspect: 1, // DVASPECT_CONTENT
-        lindex: -1,
-        tymed: 1, // TYMED_HGLOBAL
-    };
-    let medium = unsafe { dobj.GetData(&fmt) }.expect("GetData(CF_HDROP) must return valid medium after stage complete");
-    assert_eq!(medium.tymed, 1);
-    let hg = unsafe { medium.u.hGlobal };
-    let hd = windows::Win32::UI::Shell::HDROP(hg.0 as isize);
-    let cnt = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hd, 0xFFFF_FFFF, None) };
-    assert_eq!(cnt, 2, "CF_HDROP must contain exactly 2 top-level staged paths");
-    let mut got_paths = Vec::new();
-    for i in 0..cnt {
-        let mut buf = [0u16; 1024];
-        let n = unsafe { windows::Win32::UI::Shell::DragQueryFileW(hd, i, Some(buf.as_mut_slice())) };
-        got_paths.push(String::from_utf16_lossy(&buf[..n as usize]));
-    }
-    // QueryGetData for unsupported formats (like Shell IDList) must NOT claim S_OK
-    let unsupported_fmt = windows::Win32::System::Com::FORMATETC {
-        cfFormat: 65000, ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 1,
-    };
-    let hr_unsup = unsafe { dobj.QueryGetData(&unsupported_fmt) };
-    assert_ne!(hr_unsup.0, 0, "QueryGetData for unsupported format must not return S_OK");
-
-    let expect_a = f1.to_string_lossy().to_string();
-    let expect_b = d1.to_string_lossy().to_string();
-    assert!(got_paths.iter().any(|p| p.eq_ignore_ascii_case(&expect_a)), "got {got_paths:?} missing {expect_a}");
-    assert!(got_paths.iter().any(|p| p.eq_ignore_ascii_case(&expect_b)), "got {got_paths:?} missing {expect_b}");
-    unsafe { let _ = windows::Win32::Foundation::GlobalFree(hg); }
-}
-
-#[cfg(windows)]
-#[test]
 fn statuses_reflect_real_system_resolution_not_just_hkcu_string() {
     // Read-only check against whatever is currently in registry for .zip:
     let st = pakpak_lib::win_assoc::statuses().unwrap();
@@ -773,51 +719,111 @@ fn statuses_reflect_real_system_resolution_not_just_hkcu_string() {
 
 #[cfg(windows)]
 #[test]
-fn shell_idroptarget_copies_deferred_cfhdrop_into_real_target_folder() {
-    use windows::Win32::System::Com::IBindCtx;
+fn drop_on_demand_does_not_extract_until_shell_requests_data_then_copies_to_target() {
+    use windows::Win32::System::Com::{FORMATETC, IBindCtx};
     use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, DROPEFFECT, DROPEFFECT_COPY};
     use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
     use windows::Win32::UI::Shell::{BHID_SFUIObject, IShellItem, SHCreateItemFromParsingName};
 
-    unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
     let tmp = tempfile::tempdir().unwrap();
-    let target_dir = tmp.path().join("drop_target_folder");
-    std::fs::create_dir_all(&target_dir).unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("docs/sub")).unwrap();
+    let payload_a = b"On-drop extraction payload A".repeat(30);
+    fs::write(src.join("docs/hello.txt"), &payload_a).unwrap();
+    fs::write(src.join("root.txt"), b"root payload").unwrap();
 
-    let staged = tmp.path().join("staged_src");
-    std::fs::create_dir_all(staged.join("subfolder")).unwrap();
-    std::fs::write(staged.join("subfolder").join("a.txt"), b"payload-A").unwrap();
-    std::fs::write(staged.join("hello.txt"), b"payload-hello").unwrap();
+    let archive = tmp.path().join("ondemand.zip");
+    let creq = make_compress_req(
+        vec![src.join("docs").to_string_lossy().to_string(), src.join("root.txt").to_string_lossy().to_string()],
+        &archive, "zip",
+    );
+    compress_ok(&creq);
 
-    // Simulate background extraction still running at drag start (finishes after 120ms, while GetData waits)
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let shared = pakpak_lib::dragout::new_drag_stage_shared(cancel);
-    let s2 = shared.clone();
-    let item_paths = vec![staged.join("subfolder"), staged.join("hello.txt")];
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        pakpak_lib::dragout::complete_drag_stage(&s2, Some(item_paths));
-    });
+    let store = std::sync::Arc::new(SessionStore::new());
+    let view = open_archive_session(&store, &archive.to_string_lossy(), None, "auto").unwrap();
+    let staging = tmp.path().join("staging_empty");
+    fs::create_dir_all(&staging).unwrap();
+    let reporter = std::sync::Arc::new(ProgressReporter::for_test(
+        "drag-ondemand-test", "extract", 0, std::sync::Arc::new(AtomicBool::new(false)),
+    ));
+    reporter.auto_finish.store(false, std::sync::atomic::Ordering::Relaxed);
 
-    let dobj = pakpak_lib::dragout::create_deferred_data_object(shared).unwrap();
+    let state = pakpak_lib::dragout::new_drop_state(
+        store.clone(), view.session_id.clone(),
+        vec!["docs".into(), "root.txt".into()], None, staging.clone(), reporter.clone(),
+    ).unwrap();
 
-    let path_str = target_dir.to_string_lossy().replace('/', "\\");
-    let wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    // 1. Before any drop: NO extraction has happened (staging is empty!)
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "drag start must NOT pre-extract");
+
+    // 2. Early QueryGetData for virtual formats (what DragEnter does) must NOT extract either
+    let data_object = pakpak_lib::dragout::make_drop_data_object(state.clone());
+    let fmt_desc = FORMATETC { cfFormat: pakpak_lib::dragout::cf_filedescriptor(), ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 1 };
+    let file_idx = state.descriptors.iter().position(|d| !d.is_dir).expect("at least one file descriptor") as i32;
+    let fmt_contents = FORMATETC { cfFormat: pakpak_lib::dragout::cf_filecontents(), ptd: std::ptr::null_mut(), dwAspect: 1, lindex: file_idx, tymed: 4 };
+    let fmt_contents_any = FORMATETC { cfFormat: pakpak_lib::dragout::cf_filecontents(), ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 4 };
+    assert_eq!(unsafe { data_object.QueryGetData(&fmt_desc) }.0, 0, "FileGroupDescriptorW must be advertised");
+    assert_eq!(unsafe { data_object.QueryGetData(&fmt_contents_any) }.0, 0, "FileContents stream must be advertised");
+    assert_eq!(unsafe { data_object.QueryGetData(&fmt_contents) }.0, 0, "FileContents stream must be advertised for file index");
+    // CF_HDROP must NOT be advertised (would make Explorer request real files during hover)
+    let fmt_hdrop = FORMATETC { cfFormat: 15, ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 1 };
+    assert_ne!(unsafe { data_object.QueryGetData(&fmt_hdrop) }.0, 0, "CF_HDROP must not be advertised by virtual drop object");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "QueryGetData must NOT trigger extraction");
+
+    // 3. Real Shell drop target for a destination folder -> Drop calls GetData -> extracts ON DEMAND
+    unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
+    let target_dir = tmp.path().join("target_folder");
+    fs::create_dir_all(&target_dir).unwrap();
+    let pstr = target_dir.to_string_lossy().replace('/', "\\");
+    let wide: Vec<u16> = pstr.encode_utf16().chain(std::iter::once(0)).collect();
     let item: IShellItem = unsafe { SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None::<&IBindCtx>) }
         .expect("bind target IShellItem");
     let drop_target: IDropTarget = unsafe { item.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject) }
-        .expect("bind shell IDropTarget via BHID_SFUIObject");
+        .expect("bind shell IDropTarget");
 
     let mut effect = DROPEFFECT(DROPEFFECT_COPY.0);
     let pt = windows::Win32::Foundation::POINTL { x: 10, y: 10 };
-    let ks = MODIFIERKEYS_FLAGS(1); // MK_LBUTTON
+    let ks = MODIFIERKEYS_FLAGS(1);
+    unsafe { drop_target.DragEnter(&data_object, ks, pt, &mut effect) }.expect("DragEnter");
+    assert!(effect.0 != 0, "shell refused CF_HDROP data object at DragEnter");
+    // Still no extraction after DragEnter/DragOver (metadata-only virtual formats)
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "DragEnter must NOT extract");
+    assert!(state.cached_result().is_none(), "DragEnter must NOT trigger archive extraction");
+    unsafe { drop_target.Drop(&data_object, ks, pt, &mut effect) }.expect("Drop");
 
-    unsafe { drop_target.DragEnter(&dobj, ks, pt, &mut effect) }.expect("shell DragEnter");
-    assert!(effect.0 != 0, "shell drop target refused IDataObject at DragEnter (effect={})", effect.0);
-
-    unsafe { drop_target.Drop(&dobj, ks, pt, &mut effect) }.expect("shell Drop");
-
-    assert_eq!(std::fs::read(target_dir.join("subfolder").join("a.txt")).unwrap(), b"payload-A", "folder file not dropped to target!");
-    assert_eq!(std::fs::read(target_dir.join("hello.txt")).unwrap(), b"payload-hello", "hello.txt not dropped to target!");
+    // 4. After Drop: files extracted to staging AND copied by shell into target folder
+    assert!(staging.join("docs").join("hello.txt").is_file(), "staging extraction missing after drop");
+    assert_eq!(fs::read(target_dir.join("docs").join("hello.txt")).unwrap(), payload_a, "nested file not copied to target");
+    assert_eq!(fs::read(target_dir.join("root.txt")).unwrap(), b"root payload", "root file not copied to target");
     unsafe { OleUninitialize(); }
+}
+
+#[cfg(windows)]
+#[test]
+fn drop_on_demand_cancel_extracts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("data.txt"), b"cancel test").unwrap();
+    let archive = tmp.path().join("cancel.zip");
+    let creq = make_compress_req(vec![src.join("data.txt").to_string_lossy().to_string()], &archive, "zip");
+    compress_ok(&creq);
+
+    let store = std::sync::Arc::new(SessionStore::new());
+    let view = open_archive_session(&store, &archive.to_string_lossy(), None, "auto").unwrap();
+    let staging = tmp.path().join("staging_cancel");
+    fs::create_dir_all(&staging).unwrap();
+    let reporter = std::sync::Arc::new(ProgressReporter::for_test(
+        "drag-cancel-test", "extract", 0, std::sync::Arc::new(AtomicBool::new(false)),
+    ));
+    reporter.auto_finish.store(false, std::sync::atomic::Ordering::Relaxed);
+    let state = pakpak_lib::dragout::new_drop_state(
+        store.clone(), view.session_id.clone(), vec!["data.txt".into()], None, staging.clone(), reporter.clone(),
+    ).unwrap();
+    let data_object = pakpak_lib::dragout::make_drop_data_object(state.clone());
+    // Metadata query only (drag cancelled without dropping) -> nothing extracted
+    let fmt = windows::Win32::System::Com::FORMATETC { cfFormat: pakpak_lib::dragout::cf_filedescriptor(), ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 1 };
+    assert_eq!(unsafe { data_object.QueryGetData(&fmt) }.0, 0);
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    assert!(state.cached_result().is_none(), "cancelled drag must not have extracted anything");
 }

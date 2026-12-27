@@ -741,11 +741,11 @@ fn drag_staging_root() -> PathBuf {
     std::env::temp_dir().join("PakpakDrag")
 }
 
-/// Removes abandoned drag staging folders older than 2 hours (called once on startup).
+/// Removes abandoned drag staging folders older than 10 minutes (called once on startup).
 fn cleanup_stale_drag_staging() {
     let root = drag_staging_root();
     if let Ok(rd) = std::fs::read_dir(&root) {
-        let cutoff = std::time::Duration::from_secs(2 * 3600);
+        let cutoff = std::time::Duration::from_secs(10 * 60);
         for entry in rd.flatten() {
             if let Ok(md) = entry.metadata() {
                 if md.is_dir() {
@@ -800,71 +800,101 @@ async fn start_archive_drag_out(
             .filter(|e| !e.is_dir && crate::formats::entry_selected(&e.path, &uniq))
             .map(|e| e.size)
             .sum();
+        let reporter = Arc::new(ProgressReporter::new(app.clone(), req.task_id.clone(), "extract", est_total.max(1), cancel_flag));
+        // Suppress internal "finish" events so UI never claims completion before files are actually dropped.
+        reporter.auto_finish.store(false, std::sync::atomic::Ordering::Relaxed);
 
         if is_offscreen {
-            let rep = Arc::new(ProgressReporter::new(app, req.task_id.clone(), "extract", est_total.max(1), cancel_flag));
-            let r = engine::extract_for_drag_with_reporter(&ss, &req.session_id, &uniq, req.password.clone(), &staging, rep);
+            // Offscreen automation: no OLE drag; run extraction directly for smoke verification.
+            let r = engine::extract_for_drag_with_reporter(&ss, &req.session_id, &uniq, req.password.clone(), &staging, reporter.clone());
             ts.end(&req.task_id);
+            reporter.auto_finish.store(true, std::sync::atomic::Ordering::Relaxed);
             return match r {
-                Ok(_) => Ok(format!("OffscreenStaged:{}", staging.to_string_lossy())),
-                Err(e) => Err(e),
+                Ok(_) => {
+                    reporter.finish(true, "离屏拖出暂存完成", String::new());
+                    Ok(format!("OffscreenStaged:{}", staging.to_string_lossy()))
+                }
+                Err(e) => {
+                    reporter.finish(false, e.message.clone(), String::new());
+                    let _ = std::fs::remove_dir_all(&staging);
+                    Err(e)
+                }
             };
         }
 
-        let shared = dragout::new_drag_stage_shared(cancel_flag.clone());
-        let staging_w = staging.clone();
-        let ss_w = ss.clone();
-        let uniq_w = uniq.clone();
-        let pwd_w = req.password.clone();
-        let task_id_w = req.task_id.clone();
-        let app_w = app.clone();
-        let ts_w = ts.clone();
-        let cancel_w = cancel_flag.clone();
-        let shared_w = shared.clone();
+        // NO PRE-EXTRACTION: drag start only prepares an empty staging dir and starts system drag.
+        reporter.set_current("松手放到目标位置后再解压…");
+        reporter.emit(true);
 
-        let worker = std::thread::spawn(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let rep = Arc::new(ProgressReporter::new(app_w, task_id_w.clone(), "extract", est_total.max(1), cancel_w));
-                engine::extract_for_drag_with_reporter(&ss_w, &req.session_id, &uniq_w, pwd_w, &staging_w, rep)
-            }));
-            match res {
-                Ok(Ok(items)) => dragout::complete_drag_stage(&shared_w, Some(items)),
-                _ => dragout::complete_drag_stage(&shared_w, None),
-            }
-            ts_w.end(&task_id_w);
-        });
-
-        let shared_ole = shared.clone();
+        let state = dragout::new_drop_state(
+            ss.clone(),
+            req.session_id.clone(),
+            uniq.clone(),
+            req.password.clone(),
+            staging.clone(),
+            reporter.clone(),
+        )?;
+        // DoDragDrop MUST run on the main UI thread (accurate mouse button state + ReleaseCapture).
+        // The COM IDataObject is created INSIDE the main-thread closure because COM interfaces are !Send.
+        let state_for_main = state.clone();
         let (tx, rx) = std::sync::mpsc::channel::<AppResult<String>>();
-        let ole_thread = std::thread::spawn(move || {
+        app.run_on_main_thread(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                dragout::run_deferred_ole_drag_on_this_thread(shared_ole)
+                let data_object = dragout::make_drop_data_object(state_for_main);
+                dragout::run_ole_drag_object(data_object)
             }))
             .unwrap_or_else(|_| Err(ApiError::new("DRAG_PANIC", "系统拖拽异常中断")));
             let _ = tx.send(r);
-        });
+        })
+        .map_err(|e| ApiError::new("DRAG_MAIN_THREAD", e.to_string()))?;
+        let drag_res = rx.recv().unwrap_or_else(|_| Err(ApiError::new("DRAG_CHANNEL", "拖拽通道关闭")));
 
-        let ole_res = rx.recv().unwrap_or_else(|_| Err(ApiError::new("DRAG_THREAD_FAIL", "拖拽线程异常退出")));
-        let _ = ole_thread.join();
-
-        cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        dragout::abort_drag_stage(&shared);
-        let _ = worker.join();
+        reporter.auto_finish.store(true, std::sync::atomic::Ordering::Relaxed);
         ts.end(&req.task_id);
+        let extracted = state.cached_result();
 
-        let dropped = matches!(&ole_res, Ok(s) if s == "Dropped");
-        let delay_s = if dropped { 45 } else { 5 };
-        let staging_clean = staging.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(delay_s));
-            let _ = std::fs::remove_dir_all(&staging_clean);
-        });
-
-        ole_res
+        match drag_res {
+            Ok(outcome) if outcome == "Dropped" => match extracted {
+                Some(Ok(items)) if !items.is_empty() => {
+                    reporter.set_processed(est_total.max(1));
+                    reporter.finish(true, "已放到目标位置", String::new());
+                    let staging_clean = staging.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(45));
+                        let _ = std::fs::remove_dir_all(&staging_clean);
+                    });
+                    Ok("Dropped".to_string())
+                }
+                Some(Err((code, message))) => {
+                    reporter.finish(false, format!("拖出解压失败：{}", message), String::new());
+                    let _ = std::fs::remove_dir_all(&staging);
+                    Err(ApiError::new(code, message))
+                }
+                _ => {
+                    reporter.finish(false, "拖出未完成（未解压）", String::new());
+                    let _ = std::fs::remove_dir_all(&staging);
+                    Ok("Cancel".to_string())
+                }
+            },
+            Ok(_) => {
+                let msg = if extracted.is_some() {
+                    "拖出已取消（已解压但未放到目标位置）"
+                } else {
+                    "拖出已取消（未解压）"
+                };
+                reporter.finish(false, msg, String::new());
+                let _ = std::fs::remove_dir_all(&staging);
+                Ok("Cancel".to_string())
+            }
+            Err(e) => {
+                reporter.finish(false, format!("拖出失败：{}", e.message), String::new());
+                let _ = std::fs::remove_dir_all(&staging);
+                Err(e)
+            }
+        }
     })
     .await
 }
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 
 pub fn run() {

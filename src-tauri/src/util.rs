@@ -499,6 +499,9 @@ pub struct ProgressReporter {
     last_emit: Mutex<Instant>,
     pub cancel: Arc<AtomicBool>,
     current_file: Mutex<String>,
+    /// When false, `finish()` is ignored so callers can suppress intermediate task completion
+    /// (e.g. drag-out staging extraction must not show "解压完成" before files are actually placed).
+    pub auto_finish: AtomicBool,
 }
 
 impl ProgressReporter {
@@ -515,6 +518,7 @@ impl ProgressReporter {
             last_emit: Mutex::new(Instant::now() - Duration::from_millis(500)),
             cancel,
             current_file: Mutex::new(String::new()),
+            auto_finish: AtomicBool::new(true),
         }
     }
 
@@ -531,6 +535,7 @@ impl ProgressReporter {
             last_emit: Mutex::new(Instant::now() - Duration::from_millis(500)),
             cancel,
             current_file: Mutex::new(String::new()),
+            auto_finish: AtomicBool::new(true),
         }
     }
 
@@ -613,6 +618,9 @@ impl ProgressReporter {
     }
 
     pub fn finish(&self, success: bool, message: impl Into<String>, output_path: impl Into<String>) {
+        if !self.auto_finish.load(Ordering::Relaxed) {
+            return;
+        }
         let processed = self.processed.load(Ordering::Relaxed);
         let total = self.total.load(Ordering::Relaxed);
         let elapsed = self.start.elapsed().as_secs_f64().max(0.001);

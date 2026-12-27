@@ -1668,15 +1668,21 @@ input[type="range"] {
 
 .task-root {
   position: fixed;
-  right: 18px;
-  bottom: 42px;
-  width: 380px;
+  left: 50%;
+  top: 50%;
+  right: auto;
+  bottom: auto;
+  transform: translate(-50%, -50%);
+  width: 440px;
+  max-width: calc(100vw - 48px);
   display: flex;
-  flex-direction: column-reverse;
+  flex-direction: column;
   gap: 10px;
-  z-index: 850;
+  z-index: 2500;
+  pointer-events: none;
 }
 .task-card {
+  pointer-events: auto;
   background: rgba(255, 255, 255, 0.98);
   backdrop-filter: blur(18px);
   border: 1px solid #e1dfdc;
@@ -2253,9 +2259,6 @@ select.fluent-native-hidden {
 }
 
 /* Status bar inline extraction progress & elevated task progress cards */
-.task-root {
-  z-index: 2500 !important;
-}
 .task-bar {
   height: 8px;
   background: #eceae7;
