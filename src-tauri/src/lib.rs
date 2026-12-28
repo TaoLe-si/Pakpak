@@ -15,7 +15,7 @@ pub mod win_assoc;
 
 use engine::SessionStore;
 use errors::{ApiError, AppResult};
-use formats::zip_engine::update_zip_atomic;
+use formats::zip_engine::update_zip_with_encoding;
 use settings::SettingsManager;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -151,6 +151,26 @@ where
         .map_err(|e| ApiError::new("TASK_JOIN_ERROR", e.to_string()))?
 }
 
+async fn run_task<T: Send + 'static>(
+    app: AppHandle,
+    tasks: Arc<TaskRegistry>,
+    id: String,
+    phase: &str,
+    work: impl FnOnce(Arc<ProgressReporter>) -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    let cancel = tasks.begin(&id);
+    let reporter = Arc::new(ProgressReporter::new(app, id.clone(), phase, 0, cancel));
+    let worker = reporter.clone();
+    let result = spawn_heavy(move || work(worker)).await;
+    tasks.end(&id);
+    // Includes errors before the engine starts, e.g. expired sessions and I/O
+    // failures during source enumeration. finish is idempotent per attempt.
+    if let Err(e) = &result {
+        reporter.finish(false, &e.message, "");
+    }
+    result
+}
+
 // ---------------- Settings & basic queries ----------------
 
 #[tauri::command]
@@ -281,18 +301,15 @@ async fn extract_archive(
 ) -> AppResult<ExtractResult> {
     let settings_val = settings.get();
     let ss = sessions.inner().clone();
-    let ts = tasks.inner().clone();
-    let cancel = ts.begin(&req.task_id);
-    let task_id = req.task_id.clone();
-    let rep = Arc::new(ProgressReporter::new(app, task_id.clone(), "extract", 0, cancel));
-    let ts2 = ts.clone();
+    run_task(app, tasks.inner().clone(), req.task_id.clone(), "extract", move |rep| {
+        engine::extract_archive_session(&ss, &req, &settings_val, rep)
+    }).await
+}
 
-    spawn_heavy(move || {
-        let r = engine::extract_archive_session(&ss, &req, &settings_val, rep);
-        ts2.end(&task_id);
-        r
-    })
-    .await
+#[tauri::command]
+async fn compression_conflicts(req: CompressRequest) -> AppResult<Vec<types::ExistingOutput>> {
+    tauri::async_runtime::spawn_blocking(move || engine::compression_conflicts(&req))
+        .await.map_err(|e| ApiError::new("TASK_ERROR", e.to_string()))?
 }
 
 #[tauri::command]
@@ -303,18 +320,9 @@ async fn compress_archive(
     tasks: State<'_, Arc<TaskRegistry>>,
 ) -> AppResult<CompressResult> {
     let st = settings.inner().clone();
-    let ts = tasks.inner().clone();
-    let cancel = ts.begin(&req.task_id);
-    let task_id = req.task_id.clone();
-    let rep = Arc::new(ProgressReporter::new(app, task_id.clone(), "compress", 0, cancel));
-    let ts2 = ts.clone();
-
-    let result = spawn_heavy(move || {
-        let r = engine::compress_files(&req, rep);
-        ts2.end(&task_id);
-        r
-    })
-    .await;
+    let result = run_task(app, tasks.inner().clone(), req.task_id.clone(), "compress", move |rep| {
+        engine::compress_files(&req, rep)
+    }).await;
 
     if let Ok(ref r) = result {
         if let Some(first) = r.output_files.first() {
@@ -339,22 +347,9 @@ async fn test_archive(
 ) -> AppResult<usize> {
     let settings_val = settings.get();
     let ss = sessions.inner().clone();
-    let ts = tasks.inner().clone();
-    let cancel = ts.begin(&task_id);
-    let tid2 = task_id.clone();
-    let rep = Arc::new(ProgressReporter::new(app, task_id, "test", 0, cancel));
-    spawn_heavy(move || {
-        let r = engine::test_archive_session(
-            &ss,
-            &session_id,
-            password.as_deref(),
-            &settings_val,
-            rep,
-        );
-        ts.end(&tid2);
-        r
-    })
-    .await
+    run_task(app, tasks.inner().clone(), task_id, "test", move |rep| {
+        engine::test_archive_session(&ss, &session_id, password.as_deref(), &settings_val, rep)
+    }).await
 }
 
 #[tauri::command]
@@ -434,59 +429,13 @@ async fn add_files_to_zip(
     password: String,
     task_id: String,
     app: AppHandle,
-    settings: State<'_, Arc<SettingsManager>>,
     sessions: State<'_, Arc<SessionStore>>,
     tasks: State<'_, Arc<TaskRegistry>>,
 ) -> AppResult<ArchiveSessionView> {
-    let session = sessions.get(&session_id)?;
-    if !matches!(session.kind, detect::FormatKind::Zip) {
-        return Err(ApiError::unsupported(
-            "原地追加仅支持 ZIP；其他格式请新建压缩包以保障原包安全",
-        ));
-    }
-    let bundle = util::collect_sources(&sources)?;
-    let enc = settings.get().zip_encoding;
-    let existing_pwd = if password.is_empty() {
-        session.password.clone()
-    } else {
-        password
-    };
-    let pwd_for_write = existing_pwd.clone();
-    let open_path = session.open_path.clone();
-
-    let ts = tasks.inner().clone();
-    let cancel = ts.begin(&task_id);
-    let tid2 = task_id.clone();
-    let rep = Arc::new(ProgressReporter::new(app, task_id, "compress", 0, cancel));
-    rep.set_total(bundle.total_bytes.max(1));
-
-    spawn_heavy(move || -> AppResult<()> {
-        let r = update_zip_atomic(
-            &open_path,
-            &bundle.files,
-            &bundle.dirs,
-            &[],
-            level,
-            &pwd_for_write,
-            &rep,
-        );
-        ts.end(&tid2);
-        r.map(|_| ())
-    })
-    .await?;
-
-    sessions.invalidate_path(&session.open_path);
     let ss = sessions.inner().clone();
-    let pstr = session.open_path.to_string_lossy().to_string();
-    let pwd_reopen = if existing_pwd.is_empty() {
-        None
-    } else {
-        Some(existing_pwd)
-    };
-    spawn_heavy(move || {
-        engine::open_archive_session(&ss, &pstr, pwd_reopen.as_deref(), &enc)
-    })
-    .await
+    run_task(app, tasks.inner().clone(), task_id, "compress", move |rep| {
+        edit_zip(&ss, &session_id, &sources, &[], level, password, rep)
+    }).await
 }
 
 #[tauri::command]
@@ -497,47 +446,37 @@ async fn delete_entries_from_zip(
     password: String,
     task_id: String,
     app: AppHandle,
-    settings: State<'_, Arc<SettingsManager>>,
     sessions: State<'_, Arc<SessionStore>>,
     tasks: State<'_, Arc<TaskRegistry>>,
 ) -> AppResult<ArchiveSessionView> {
-    let session = sessions.get(&session_id)?;
-    if !matches!(session.kind, detect::FormatKind::Zip) {
-        return Err(ApiError::unsupported("仅支持从 ZIP 中直接删除条目"));
-    }
-    let enc = settings.get().zip_encoding;
-    let existing_pwd = if password.is_empty() {
-        session.password.clone()
-    } else {
-        password
-    };
-    let pwd_write = existing_pwd.clone();
-    let open_path = session.open_path.clone();
-
-    let ts = tasks.inner().clone();
-    let cancel = ts.begin(&task_id);
-    let tid2 = task_id.clone();
-    let rep = Arc::new(ProgressReporter::new(app, task_id, "compress", 0, cancel));
-
-    spawn_heavy(move || {
-        let r = update_zip_atomic(&open_path, &[], &[], &paths, level, &pwd_write, &rep);
-        ts.end(&tid2);
-        r.map(|_| ())
-    })
-    .await?;
-
-    sessions.invalidate_path(&session.open_path);
     let ss = sessions.inner().clone();
-    let pstr = session.open_path.to_string_lossy().to_string();
-    let pwd_reopen = if existing_pwd.is_empty() {
-        None
-    } else {
-        Some(existing_pwd)
-    };
-    spawn_heavy(move || {
-        engine::open_archive_session(&ss, &pstr, pwd_reopen.as_deref(), &enc)
-    })
-    .await
+    run_task(app, tasks.inner().clone(), task_id, "compress", move |rep| {
+        edit_zip(&ss, &session_id, &[], &paths, level, password, rep)
+    }).await
+}
+
+fn edit_zip(
+    sessions: &SessionStore,
+    session_id: &str,
+    sources: &[String],
+    paths: &[String],
+    level: i32,
+    password: String,
+    reporter: Arc<ProgressReporter>,
+) -> AppResult<ArchiveSessionView> {
+    let session = sessions.get(session_id)?;
+    if !matches!(session.kind, detect::FormatKind::Zip) {
+        return Err(ApiError::unsupported("仅支持在 ZIP 压缩包中直接添加或删除条目"));
+    }
+    let bundle = util::collect_sources_cancellable(sources, Some(&reporter))?;
+    let pwd = if password.is_empty() { &session.password } else { &password };
+    let path = &session.open_path;
+    let encoding = &session.encoding;
+    update_zip_with_encoding(path, &bundle.files, &bundle.dirs, paths, level, pwd, encoding, &reporter)?;
+    sessions.invalidate_path(path);
+    let view = engine::open_archive_session(sessions, &path.to_string_lossy(), Some(pwd), encoding)?;
+    reporter.finish(true, "ZIP 更新完成", &view.info.path);
+    Ok(view)
 }
 
 // ---------------- File association commands ----------------
@@ -616,6 +555,7 @@ fn make_openas_sample(ext: &str) -> AppResult<PathBuf> {
     let compressed_ok = if can_compress_fmt {
         let tmp_out = root.join(format!("_gen_{}{}", std::process::id(), clean_ext));
         let req = CompressRequest {
+            confirmed_outputs: Vec::new(),
             sources: vec![src_path.to_string_lossy().to_string()],
             dest_path: tmp_out.to_string_lossy().to_string(),
             format: fmt.clone(),
@@ -747,6 +687,9 @@ fn cleanup_stale_drag_staging() {
     if let Ok(rd) = std::fs::read_dir(&root) {
         let cutoff = std::time::Duration::from_secs(10 * 60);
         for entry in rd.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("drag-") {
+                continue;
+            }
             if let Ok(md) = entry.metadata() {
                 if md.is_dir() {
                     if let Ok(modified) = md.modified() {
@@ -773,128 +716,71 @@ async fn start_archive_drag_out(
     let ts = tasks.inner().clone();
     let is_offscreen = off.0.enabled;
 
-    spawn_heavy(move || {
-        let session = ss.get(&req.session_id)?;
-        let mut uniq: Vec<String> = Vec::new();
-        for p in &req.selected_paths {
-            let c = p.replace('\\', "/").trim_matches('/').to_string();
-            if !c.is_empty() && !uniq.iter().any(|u| u == &c) {
-                uniq.push(c);
-            }
-        }
-        let snap = uniq.clone();
-        uniq.retain(|p| !snap.iter().any(|o| o != p && p.starts_with(&format!("{o}/"))));
-        if uniq.is_empty() {
-            return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的项目"));
-        }
-
+    run_task(app.clone(), ts, req.task_id.clone(), "extract", move |reporter| {
         let root = drag_staging_root();
         std::fs::create_dir_all(&root)?;
-        let staging = root.join(format!("drag-{}-{}", chrono::Local::now().timestamp_millis(), std::process::id()));
-        std::fs::create_dir_all(&staging)?;
-
-        let cancel_flag = ts.begin(&req.task_id);
-        let est_total: u64 = session
-            .entries
-            .iter()
-            .filter(|e| !e.is_dir && crate::formats::entry_selected(&e.path, &uniq))
-            .map(|e| e.size)
-            .sum();
-        let reporter = Arc::new(ProgressReporter::new(app.clone(), req.task_id.clone(), "extract", est_total.max(1), cancel_flag));
-        // Suppress internal "finish" events so UI never claims completion before files are actually dropped.
-        reporter.auto_finish.store(false, std::sync::atomic::Ordering::Relaxed);
-
-        if is_offscreen {
-            // Offscreen automation: no OLE drag; run extraction directly for smoke verification.
-            let r = engine::extract_for_drag_with_reporter(&ss, &req.session_id, &uniq, req.password.clone(), &staging, reporter.clone());
-            ts.end(&req.task_id);
-            reporter.auto_finish.store(true, std::sync::atomic::Ordering::Relaxed);
-            return match r {
-                Ok(_) => {
-                    reporter.finish(true, "离屏拖出暂存完成", String::new());
-                    Ok(format!("OffscreenStaged:{}", staging.to_string_lossy()))
-                }
-                Err(e) => {
-                    reporter.finish(false, e.message.clone(), String::new());
-                    let _ = std::fs::remove_dir_all(&staging);
-                    Err(e)
-                }
-            };
-        }
-
-        // NO PRE-EXTRACTION: drag start only prepares an empty staging dir and starts system drag.
-        reporter.set_current("松手放到目标位置后再解压…");
-        reporter.emit(true);
-
+        let staging = tempfile::Builder::new().prefix("drag-").tempdir_in(&root)?;
         let state = dragout::new_drop_state(
-            ss.clone(),
-            req.session_id.clone(),
-            uniq.clone(),
-            req.password.clone(),
-            staging.clone(),
-            reporter.clone(),
+            ss, req.session_id, req.selected_paths, req.password,
+            staging.path().to_path_buf(), reporter.clone(),
         )?;
-        // DoDragDrop MUST run on the main UI thread (accurate mouse button state + ReleaseCapture).
-        // The COM IDataObject is created INSIDE the main-thread closure because COM interfaces are !Send.
-        let state_for_main = state.clone();
-        let (tx, rx) = std::sync::mpsc::channel::<AppResult<String>>();
-        app.run_on_main_thread(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let data_object = dragout::make_drop_data_object(state_for_main);
-                dragout::run_ole_drag_object(data_object)
-            }))
-            .unwrap_or_else(|_| Err(ApiError::new("DRAG_PANIC", "系统拖拽异常中断")));
-            let _ = tx.send(r);
-        })
-        .map_err(|e| ApiError::new("DRAG_MAIN_THREAD", e.to_string()))?;
-        let drag_res = rx.recv().unwrap_or_else(|_| Err(ApiError::new("DRAG_CHANNEL", "拖拽通道关闭")));
-
+        let total = state.descriptors.iter().filter(|d| !d.is_dir)
+            .fold(0u64, |sum, d| sum.saturating_add(d.size));
+        reporter.set_total(total);
+        reporter.check_cancel()?;
+        // Keep the extraction engine from announcing success before Shell
+        // confirms the drop. Every early return still releases the task and tempdir.
+        reporter.auto_finish.store(false, std::sync::atomic::Ordering::Relaxed);
+        let result = if is_offscreen {
+            engine::extract_for_drag_with_reporter(
+                &state.ss, &state.session_id, &state.selected, state.password.clone(),
+                staging.path(), reporter.clone(),
+            ).map(|_| format!("OffscreenStaged:{}", staging.path().display()))
+        } else {
+            reporter.set_current("松手放到目标位置后再解压…");
+            reporter.emit(true);
+            run_shell_drag(&app, state)
+        };
         reporter.auto_finish.store(true, std::sync::atomic::Ordering::Relaxed);
-        ts.end(&req.task_id);
-        let extracted = state.cached_result();
-
-        match drag_res {
-            Ok(outcome) if outcome == "Dropped" => match extracted {
-                Some(Ok(items)) if !items.is_empty() => {
-                    reporter.set_processed(est_total.max(1));
-                    reporter.finish(true, "已放到目标位置", String::new());
-                    let staging_clean = staging.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs(45));
-                        let _ = std::fs::remove_dir_all(&staging_clean);
-                    });
-                    Ok("Dropped".to_string())
-                }
-                Some(Err((code, message))) => {
-                    reporter.finish(false, format!("拖出解压失败：{}", message), String::new());
-                    let _ = std::fs::remove_dir_all(&staging);
-                    Err(ApiError::new(code, message))
-                }
-                _ => {
-                    reporter.finish(false, "拖出未完成（未解压）", String::new());
-                    let _ = std::fs::remove_dir_all(&staging);
-                    Ok("Cancel".to_string())
-                }
-            },
-            Ok(_) => {
-                let msg = if extracted.is_some() {
-                    "拖出已取消（已解压但未放到目标位置）"
-                } else {
-                    "拖出已取消（未解压）"
-                };
-                reporter.finish(false, msg, String::new());
-                let _ = std::fs::remove_dir_all(&staging);
-                Ok("Cancel".to_string())
-            }
-            Err(e) => {
-                reporter.finish(false, format!("拖出失败：{}", e.message), String::new());
-                let _ = std::fs::remove_dir_all(&staging);
-                Err(e)
-            }
+        let outcome = result?;
+        if outcome == "Cancel" {
+            reporter.finish(false, "操作已取消", "");
+        } else if is_offscreen {
+            let _ = staging.keep();
+            reporter.finish(true, "离屏拖出暂存完成", "");
+        } else {
+            reporter.finish(true, "已放到目标位置", "");
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(45));
+                drop(staging);
+            });
         }
-    })
-    .await
+        Ok(outcome)
+    }).await
 }
+
+fn run_shell_drag(app: &AppHandle, state: Arc<dragout::DropOnDemandState>) -> AppResult<String> {
+    let state_for_main = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dragout::run_ole_drag_object(state_for_main)
+        }))
+        .unwrap_or_else(|_| Err(ApiError::new("DRAG_PANIC", "系统拖拽异常中断")));
+        let _ = tx.send(r);
+    })
+    .map_err(|e| ApiError::new("DRAG_MAIN_THREAD", e.to_string()))?;
+    let result = rx.recv().map_err(|_| ApiError::new("DRAG_CHANNEL", "拖拽通道关闭"))?;
+    // A failed FileContents request can make Shell return a cancellation
+    // or a generic COM error. Preserve the actual extraction error.
+    let extracted = state.cached_result().transpose().map_err(|(code, msg)| ApiError::new(code, msg))?;
+    let outcome = result?;
+    if outcome == "Dropped" && extracted.is_none() && state.descriptors.iter().any(|d| !d.is_dir && d.size > 0) {
+        return Err(ApiError::new("DRAG_NO_CONTENTS", "目标未接收文件内容"));
+    }
+    Ok(outcome)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 
 pub fn run() {
@@ -906,7 +792,7 @@ pub fn run() {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let initial_actions = parse_launch_actions(&initial_args, &cwd);
-    let settings_manager = Arc::new(SettingsManager::load());
+    let settings_manager = Arc::new(SettingsManager::load_with_persistence(!off_cfg.enabled));
 
     let off_enabled = off_cfg.enabled;
     let screenshot_path = off_cfg.screenshot_path.clone();
@@ -956,6 +842,9 @@ pub fn run() {
 
             let sm_bg = settings_manager.clone();
             std::thread::spawn(move || {
+                if off_enabled {
+                    return;
+                }
                 cleanup_stale_drag_staging();
                 if let Err(e) = win_assoc::ensure_registered() {
                     eprintln!("Pakpak association registration warning: {}", e.message);
@@ -1026,6 +915,7 @@ pub fn run() {
             reveal_path,
             open_archive,
             extract_archive,
+            compression_conflicts,
             compress_archive,
             test_archive,
             cancel_task,

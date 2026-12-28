@@ -66,8 +66,6 @@ struct RawDirEntry {
     sec: u32,
     file_id: Vec<u8>,
     su: Vec<u8>,
-    record_len: u8,
-    offset_in_dir: u64,
 }
 
 fn read_dir_entries(src: &mut IsoSource, dir_lba: u32, dir_size: u32) -> AppResult<Vec<RawDirEntry>> {
@@ -127,8 +125,6 @@ fn read_dir_entries(src: &mut IsoSource, dir_lba: u32, dir_size: u32) -> AppResu
             sec,
             file_id,
             su,
-            record_len: r[0],
-            offset_in_dir: off as u64,
         });
         off += rec_len;
     }
@@ -470,18 +466,22 @@ where
         .written_files
         .load(std::sync::atomic::Ordering::Relaxed);
     for it in items {
-        if it.is_dir {
-            continue;
-        }
         if !want(&it.path) {
             continue;
         }
         reporter.check_cancel()?;
+        if it.is_dir {
+            write_stream_entry(&mut std::io::empty(), &it.path, true, Some(0), it.mtime,
+                dest_root, overwrite_mode, reporter)?;
+            continue;
+        }
         // Check overwrite policy first to avoid decoding skipped files
         let probe_rel = crate::util::sanitize_relative_path(&it.path);
         if let Some(rel) = &probe_rel {
             let target = dest_root.join(rel);
             if crate::util::apply_overwrite_policy(&target, overwrite_mode).is_none() {
+                reporter.skipped_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                reporter.add_processed(it.size);
                 continue;
             }
         }
@@ -668,6 +668,8 @@ mod tests {
         let rep = ProgressReporter::for_test("iso-test", "extract", 22, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let outdir = dir.path().join("out");
         std::fs::create_dir_all(&outdir).unwrap();
+        extract_iso_matching(&p, &items, |path| path == "DOCS", &outdir, "overwrite", &rep).unwrap();
+        assert_eq!(std::fs::read_dir(outdir.join("DOCS")).unwrap().count(), 0);
         extract_iso_matching(&p, &items, |_| true, &outdir, "overwrite", &rep).unwrap();
         assert_eq!(std::fs::read(outdir.join("HELLO.TXT")).unwrap(), b"Hello ISO 9660!!\n");
         assert_eq!(std::fs::read(outdir.join("DOCS/A.TXT")).unwrap(), b"abcde");

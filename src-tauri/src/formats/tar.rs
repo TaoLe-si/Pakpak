@@ -107,6 +107,46 @@ fn parse_pax_mtime(s: &str) -> Option<i64> {
     Some(if neg { -whole } else { whole })
 }
 
+fn verify_header(hdr: &[u8; 512]) -> AppResult<()> {
+    // Verify header checksum (allow unsigned & signed sum variants)
+    let stored = parse_num(&hdr[148..156]);
+    let mut unsigned_sum = 0u64;
+    let mut signed_sum: i64 = 0;
+    for (i, &b) in hdr[..512].iter().enumerate() {
+        let val = if (148..156).contains(&i) { 32u64 } else { b as u64 };
+        unsigned_sum += val;
+        signed_sum += if (148..156).contains(&i) {
+            32
+        } else {
+            (b as i8) as i64
+        };
+    }
+    let signed_sum_u = signed_sum.max(0) as u64;
+    if stored != unsigned_sum && stored != signed_sum_u {
+        return Err(ApiError::invalid("TAR 头校验和错误（文件可能损坏）"));
+    }
+    Ok(())
+}
+
+fn padded_size(size: u64) -> AppResult<u64> {
+    size.checked_add((512 - size % 512) % 512)
+        .ok_or_else(|| ApiError::invalid("TAR 条目长度超出范围"))
+}
+
+fn next_header(pos: u64, size: u64, len: u64) -> AppResult<u64> {
+    let padded = padded_size(size)?;
+    pos.checked_add(512).and_then(|start| start.checked_add(padded))
+        .filter(|end| *end <= len)
+        .ok_or_else(|| ApiError::invalid("TAR 条目数据不完整，文件可能已截断"))
+}
+
+fn metadata_buffer(size: u64, max: u64) -> AppResult<Vec<u8>> {
+    if size > max {
+        return Err(ApiError::invalid("TAR 扩展头长度超出范围"));
+    }
+    Ok(vec![0; size as usize])
+}
+
 /// Streams through a TAR stream calling `visit(item, reader)` for each regular/directory entry.
 /// The visitor MUST consume or skip the entry payload before returning; any unread bytes up to
 /// `item.size` are drained automatically so the stream stays aligned to 512-byte blocks.
@@ -136,35 +176,18 @@ where
             break;
         }
 
-        // Verify header checksum (allow unsigned & signed sum variants)
-        let stored = parse_num(&hdr[148..156]);
-        let mut unsigned_sum = 0u64;
-        let mut signed_sum: i64 = 0;
-        for (i, &b) in hdr[..512].iter().enumerate() {
-            let val = if (148..156).contains(&i) { 32u64 } else { b as u64 };
-            unsigned_sum += val;
-            signed_sum += if (148..156).contains(&i) {
-                32
-            } else {
-                (b as i8) as i64
-            };
-        }
-        let signed_sum_u = signed_sum.max(0) as u64;
-        if stored != 0 && stored != unsigned_sum && stored != signed_sum_u {
-            return Err(ApiError::invalid("TAR 头校验和错误（文件可能损坏）"));
-        }
-
+        verify_header(&hdr)?;
         let typeflag = hdr[156] as char;
         let raw_size = parse_num(&hdr[124..136]);
         let raw_mtime = parse_num(&hdr[136..148]) as i64;
 
         match typeflag {
             'L' => {
-                let mut buf = vec![0u8; raw_size.min(16 * 1024 * 1024) as usize];
-                read_exact_or_eof(&mut r, &mut buf)?;
+                let mut buf = metadata_buffer(raw_size, 16 * 1024 * 1024)?;
+                r.read_exact(&mut buf)?;
                 let skip = (512 - (raw_size % 512)) % 512;
                 let mut pad = [0u8; 512];
-                read_exact_or_eof(&mut r, &mut pad[..skip as usize])?;
+                r.read_exact(&mut pad[..skip as usize])?;
                 while buf.last() == Some(&0) || buf.last() == Some(&b'\n') {
                     buf.pop();
                 }
@@ -173,17 +196,16 @@ where
             }
             'K' => {
                 // Long link name: skip payload
-                let total_skip = raw_size + (512 - (raw_size % 512)) % 512;
+                let total_skip = padded_size(raw_size)?;
                 skip_stream(&mut r, total_skip)?;
                 continue;
             }
             'x' | 'g' => {
-                let mut buf = vec![0u8; raw_size.min(64 * 1024 * 1024) as usize];
-                let got = read_exact_or_eof(&mut r, &mut buf)?;
-                buf.truncate(got);
+                let mut buf = metadata_buffer(raw_size, 64 * 1024 * 1024)?;
+                r.read_exact(&mut buf)?;
                 let skip = (512 - (raw_size % 512)) % 512;
                 let mut pad = [0u8; 512];
-                read_exact_or_eof(&mut r, &mut pad[..skip as usize])?;
+                r.read_exact(&mut pad[..skip as usize])?;
                 let kv = parse_pax_records(&buf);
                 if typeflag == 'g' {
                     for (k, v) in kv {
@@ -240,7 +262,7 @@ where
         let is_link = typeflag == '1' || typeflag == '2';
         let clean_path = path.trim_end_matches('/').replace('\\', "/");
         if clean_path.is_empty() {
-            let total_skip = size + (512 - (size % 512)) % 512;
+            let total_skip = padded_size(size)?;
             skip_stream(&mut r, total_skip)?;
             continue;
         }
@@ -278,6 +300,7 @@ pub fn read_tar_index_seekable(
 ) -> AppResult<Vec<TarItem>> {
     use std::io::{Seek, SeekFrom};
     let mut items = Vec::new();
+    let len = file.metadata()?.len();
     let mut pos: u64 = 0;
     let mut next_long_name: Option<String> = None;
     let mut next_pax: HashMap<String, String> = HashMap::new();
@@ -287,35 +310,36 @@ pub fn read_tar_index_seekable(
         let mut hdr = [0u8; 512];
         file.seek(SeekFrom::Start(pos))?;
         let n = read_exact_or_eof(file, &mut hdr)?;
-        if n < 512 || hdr.iter().all(|&b| b == 0) {
-            break;
+        if n == 0 { break; }
+        if n < 512 {
+            return Err(ApiError::invalid("TAR 文件末尾存在不完整的数据块"));
         }
+        if hdr.iter().all(|&b| b == 0) { break; }
+        verify_header(&hdr)?;
         let typeflag = hdr[156] as char;
         let raw_size = parse_num(&hdr[124..136]);
         let raw_mtime = parse_num(&hdr[136..148]) as i64;
-        let padded = raw_size + (512 - (raw_size % 512)) % 512;
 
         match typeflag {
             'L' => {
-                let mut buf = vec![0u8; raw_size.min(16 * 1024 * 1024) as usize];
+                let mut buf = metadata_buffer(raw_size, 16 * 1024 * 1024)?;
                 file.seek(SeekFrom::Start(pos + 512))?;
-                read_exact_or_eof(file, &mut buf)?;
+                file.read_exact(&mut buf)?;
                 while buf.last() == Some(&0) || buf.last() == Some(&b'\n') {
                     buf.pop();
                 }
                 next_long_name = Some(decode_with_encoding(&buf, encoding, false));
-                pos += 512 + padded;
+                pos = next_header(pos, raw_size, len)?;
                 continue;
             }
             'K' => {
-                pos += 512 + padded;
+                pos = next_header(pos, raw_size, len)?;
                 continue;
             }
             'x' | 'g' => {
-                let mut buf = vec![0u8; raw_size.min(64 * 1024 * 1024) as usize];
+                let mut buf = metadata_buffer(raw_size, 64 * 1024 * 1024)?;
                 file.seek(SeekFrom::Start(pos + 512))?;
-                let got = read_exact_or_eof(file, &mut buf)?;
-                buf.truncate(got);
+                file.read_exact(&mut buf)?;
                 let kv = parse_pax_records(&buf);
                 if typeflag == 'g' {
                     for (k, v) in kv {
@@ -324,7 +348,7 @@ pub fn read_tar_index_seekable(
                 } else {
                     next_pax = kv;
                 }
-                pos += 512 + padded;
+                pos = next_header(pos, raw_size, len)?;
                 continue;
             }
             _ => {}
@@ -378,7 +402,7 @@ pub fn read_tar_index_seekable(
                 is_link,
             });
         }
-        pos += 512 + padded;
+        pos = next_header(pos, size, len)?;
     }
     Ok(items)
 }
@@ -406,7 +430,7 @@ fn skip_stream<R: Read>(r: &mut R, mut n: u64) -> io::Result<()> {
         let want = n.min(buf.len() as u64) as usize;
         let got = read_exact_or_eof(r, &mut buf[..want])?;
         if got == 0 {
-            break;
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TAR 数据提前结束"));
         }
         n -= got as u64;
     }
@@ -519,18 +543,7 @@ impl<W: Write> TarWriter<W> {
     pub fn add_file<R: Read>(&mut self, name: &str, size: u64, mtime: i64, reader: &mut R) -> io::Result<u64> {
         let clean = name.trim_matches('/').replace('\\', "/");
         self.write_entry_name(&clean, size, mtime, b'0', 0o644)?;
-        let mut copied = 0u64;
-        let mut limited = (&mut *reader).take(size);
-        copied += io::copy(&mut limited, &mut self.out)?;
-        if copied < size {
-            let pad_zero = vec![0u8; (size - copied).min(1024 * 1024) as usize];
-            let mut remain = size - copied;
-            while remain > 0 {
-                let chunk = remain.min(pad_zero.len() as u64) as usize;
-                self.out.write_all(&pad_zero[..chunk])?;
-                remain -= chunk as u64;
-            }
-        }
+        let copied = crate::util::copy_source(reader, &mut self.out, size)?;
         let pad = (512 - (size % 512)) % 512;
         if pad > 0 {
             self.out.write_all(&[0u8; 512][..pad as usize])?;

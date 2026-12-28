@@ -3,8 +3,7 @@
 //! selected entries ONLY when Explorer requests actual file contents at mouse release (Drop).
 //!
 //! - Hovering over a folder (DragEnter/DragOver) only reads descriptors — no extraction happens.
-//! - Cancelling a drag (Esc / dropping on an invalid target) never calls `GetData(FileContents)`
-//!   and therefore extracts nothing at all.
+//! - Reject speculative stream requests until the native drag source signals button release.
 //! - On drop, the first `GetData(FileContents)` extracts selected entries once to a private
 //!   staging dir (with real progress events) and then serves disk-backed `IStream`s via
 //!   `SHCreateStreamOnFileW` for every requested file. Explorer creates folders/files from the
@@ -18,6 +17,7 @@ use crate::errors::{ApiError, AppResult};
 use crate::util::ProgressReporter;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(windows)]
 use crate::engine::SessionStore;
@@ -45,7 +45,22 @@ pub struct DropOnDemandState {
     pub staging_dir: PathBuf,
     pub reporter: Arc<ProgressReporter>,
     pub descriptors: Vec<DropDescriptor>,
-    pub result: Mutex<Option<Result<Vec<PathBuf>, (String, String)>>>,
+    released: AtomicBool,
+    result: Mutex<Option<Result<Vec<PathBuf>, (String, String)>>>,
+}
+
+/// Preserve selection order and discard descendants already covered by a directory.
+pub fn drag_selection(paths: &[String]) -> AppResult<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut roots: Vec<_> = paths.iter()
+        .map(|p| p.replace('\\', "/").trim_matches('/').to_owned())
+        .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+        .collect();
+    roots.retain(|p| !p.match_indices('/').any(|(i, _)| seen.contains(&p[..i])));
+    if roots.is_empty() {
+        return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的项目"));
+    }
+    Ok(roots)
 }
 
 #[cfg(windows)]
@@ -57,53 +72,87 @@ pub fn new_drop_state(
     staging_dir: PathBuf,
     reporter: Arc<ProgressReporter>,
 ) -> AppResult<Arc<DropOnDemandState>> {
+    use std::collections::{HashMap, HashSet};
     let session = ss.get(&session_id)?;
-    let mut descriptors: Vec<DropDescriptor> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for sel in &selected {
-        let sel_clean = sel.trim_matches('/');
-        let parent = sel_clean.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-        for e in &session.entries {
-            let matches = e.path == sel_clean || e.path.starts_with(&format!("{sel_clean}/"));
-            if !matches {
-                continue;
-            }
-            let rel = if parent.is_empty() {
-                e.path.as_str()
-            } else {
-                e.path.strip_prefix(&format!("{parent}/")).unwrap_or(&e.path)
-            };
-            let name = rel.replace('/', "\\");
-            let key = name.to_ascii_lowercase();
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            descriptors.push(DropDescriptor {
-                name,
-                is_dir: e.is_dir,
-                size: e.size,
-                modified_ts: e.modified_ts,
-                entry_path: if e.is_dir { None } else { Some(e.path.clone()) },
-            });
+    reporter.check_cancel()?;
+    let selected = drag_selection(&selected)?;
+    session.validate_selection(&selected, "")?;
+    let mut descriptors = Vec::new();
+    let mut roots = HashMap::new();
+    let mut used_names = HashSet::new();
+    let mut staged = HashSet::new();
+    // Search results may include e.g. A/readme.txt and B/readme.txt. Assign
+    // distinct display names while keeping each original path for extraction.
+    for path in &selected {
+        let leaf = crate::util::sanitize_component(path.rsplit('/').next().unwrap_or(path));
+        let mut name = leaf.clone();
+        let mut i = 1;
+        while !used_names.insert(name.to_lowercase()) {
+            let stem = std::path::Path::new(&leaf).file_stem().and_then(|s| s.to_str()).unwrap_or(&leaf);
+            name = format!("{stem} ({i}){}", &leaf[stem.len()..]);
+            i += 1;
         }
+        roots.insert(path.as_str(), name);
     }
+    for e in &session.entries {
+        let root = e.path.match_indices('/').map(|(i, _)| &e.path[..i])
+            .chain(std::iter::once(e.path.as_str()))
+            .find(|p| roots.contains_key(p));
+        let Some(root) = root else { continue };
+        let rel = crate::util::sanitize_relative_path(&e.path)
+            .ok_or_else(|| ApiError::invalid("无效的拖出路径"))?;
+        if !staged.insert(rel.to_string_lossy().to_lowercase()) {
+            return Err(ApiError::new("DRAG_NAME_COLLISION", "所选条目在 Windows 下重名，请分别拖出"));
+        }
+        let mut name = roots[root].clone();
+        for part in e.path[root.len()..].split('/').filter(|p| !p.is_empty()) {
+            name.push('\\');
+            name.push_str(&crate::util::sanitize_component(part));
+        }
+        if name.encode_utf16().count() >= 260 {
+            return Err(ApiError::new("DRAG_PATH_TOO_LONG", "拖出路径过长，请进入子目录拖出或使用解压功能"));
+        }
+        descriptors.push(DropDescriptor {
+            name,
+            is_dir: e.is_dir,
+            size: e.size,
+            modified_ts: e.modified_ts,
+            entry_path: (!e.is_dir).then(|| e.path.clone()),
+        });
+    }
+    drop(roots);
     if descriptors.is_empty() {
         return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的文件"));
     }
     Ok(Arc::new(DropOnDemandState {
         ss,
         session_id,
-        selected: selected.to_vec(),
+        selected,
         password,
         staging_dir,
         reporter,
         descriptors,
+        released: AtomicBool::new(false),
         result: Mutex::new(None),
     }))
 }
 
 impl DropOnDemandState {
+    pub fn begin_drop(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+
+    fn can_stream(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    fn record_failure(&self, error: ApiError) {
+        let mut result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*result, Some(Err(_))) {
+            *result = Some(Err((error.code, error.message)));
+        }
+    }
+
     pub fn cached_result(&self) -> Option<Result<Vec<PathBuf>, (String, String)>> {
         let g = match self.result.lock() {
             Ok(g) => g,
@@ -113,13 +162,13 @@ impl DropOnDemandState {
     }
 
     #[cfg(windows)]
-    fn extract_once(&self) -> Result<Vec<PathBuf>, (String, String)> {
+    fn extract_once(&self) -> Result<(), (String, String)> {
         let mut guard = match self.result.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if let Some(r) = guard.as_ref() {
-            return r.clone();
+            return r.as_ref().map(|_| ()).map_err(Clone::clone);
         }
         let r = crate::engine::extract_for_drag_with_reporter(
             &self.ss,
@@ -130,8 +179,9 @@ impl DropOnDemandState {
             self.reporter.clone(),
         )
         .map_err(|e| (e.code.clone(), e.message.clone()));
-        *guard = Some(r.clone());
-        r
+        let status = r.as_ref().map(|_| ()).map_err(Clone::clone);
+        *guard = Some(r);
+        status
     }
 }
 
@@ -184,11 +234,6 @@ mod win {
         v
     }
 
-    fn clean_path_str(p: &std::path::Path) -> String {
-        let s = p.to_string_lossy().to_string();
-        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-    }
-
     fn register_clipboard_format(name: &str) -> u16 {
         let w = wide_null(name);
         unsafe { RegisterClipboardFormatW(PCWSTR(w.as_ptr())) as u16 }
@@ -208,7 +253,7 @@ mod win {
         if ts <= 0 {
             return FILETIME::default();
         }
-        let ticks = ((ts + 11_644_473_600i64).max(0) as u64).saturating_mul(10_000_000);
+        let ticks = (ts as u64 + 11_644_473_600).saturating_mul(10_000_000);
         FILETIME {
             dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
             dwHighDateTime: (ticks >> 32) as u32,
@@ -216,13 +261,14 @@ mod win {
     }
 
     #[implement(IDropSource)]
-    struct PakDropSource;
+    struct PakDropSource(Arc<DropOnDemandState>);
 
     impl IDropSource_Impl for PakDropSource {
         fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
-            if fescapepressed.as_bool() {
+            if fescapepressed.as_bool() || self.0.reporter.check_cancel().is_err() {
                 DRAGDROP_S_CANCEL
             } else if (grfkeystate & MK_LBUTTON) == MODIFIERKEYS_FLAGS(0) {
+                self.0.begin_drop();
                 DRAGDROP_S_DROP
             } else {
                 S_OK
@@ -340,7 +386,14 @@ mod win {
             let items_base = (base as *mut u8).add(4);
             for (i, d) in descs.iter().enumerate() {
                 let mut fd: FILEDESCRIPTORW = std::mem::zeroed();
-                fd.dwFlags = (FD_ATTRIBUTES.0 | FD_FILESIZE.0 | FD_WRITESTIME.0 | FD_PROGRESSUI.0) as u32;
+                fd.dwFlags = (FD_ATTRIBUTES.0 | FD_PROGRESSUI.0) as u32;
+                if d.modified_ts > 0 {
+                    fd.dwFlags |= FD_WRITESTIME.0 as u32;
+                }
+                // Some single-stream formats have no decoded size in the index.
+                if !d.is_dir && d.size > 0 {
+                    fd.dwFlags |= FD_FILESIZE.0 as u32;
+                }
                 fd.dwFileAttributes = if d.is_dir { FILE_ATTRIBUTE_DIRECTORY.0 } else { FILE_ATTRIBUTE_NORMAL.0 };
                 fd.ftLastWriteTime = unix_to_filetime(d.modified_ts);
                 let sz = if d.is_dir { 0 } else { d.size };
@@ -419,7 +472,14 @@ mod win {
                     && fe.dwAspect == DVASPECT_CONTENT.0
                     && (fe.tymed & (TYMED_ISTREAM.0 as u32)) != 0
                 {
-                    // Frame content request: THIS only happens when the user drops on a real target.
+                    // A target can probe FileContents during DragEnter.
+                    if !self.state.can_stream() {
+                        return Err(hr_err(DV_E_FORMATETC));
+                    }
+                    if let Err(e) = self.state.reporter.check_cancel() {
+                        self.state.record_failure(e);
+                        return Err(hr_err(DV_E_FORMATETC));
+                    }
                     // Note: Explorer passes a combined mask (H GLOBAL|ISTREAM|ISTORAGE = 13); we may
                     // choose any medium in the mask and return TYMED_ISTREAM.
                     if fe.lindex < 0 {
@@ -443,10 +503,14 @@ mod win {
                     let entry_path = desc.entry_path.as_deref().ok_or_else(|| hr_err(DV_E_FORMATETC))?;
                     let rel = crate::util::sanitize_relative_path(entry_path).ok_or_else(|| hr_err(DV_E_FORMATETC))?;
                     let file_path = self.state.staging_dir.join(rel);
-                    let clean = clean_path_str(&file_path);
-                    let wide = wide_null(&clean);
+                    let wide = wide_null(&crate::util::extended_path(&file_path).to_string_lossy());
                     let stream: IStream = SHCreateStreamOnFileW(PCWSTR(wide.as_ptr()), 0 /* STGM_READ */)
-                        .map_err(|_| hr_err(DV_E_FORMATETC))?;
+                        .map_err(|e| {
+                            self.state.record_failure(ApiError::new(
+                                "DRAG_STREAM", format!("无法读取拖出文件 {}：{e}", desc.name),
+                            ));
+                            e
+                        })?;
                     return Ok(STGMEDIUM {
                         tymed: TYMED_ISTREAM.0 as u32,
                         u: STGMEDIUM_0 { pstm: std::mem::ManuallyDrop::new(Some(stream)) },
@@ -532,9 +596,12 @@ mod win {
                         map.retain(|(c, _)| *c != cf);
                         map.push((cf, bytes));
                     }
-                    if frelease.as_bool() {
-                        let _ = GlobalFree(hg);
-                    }
+                } else {
+                    return Err(hr_err(DV_E_FORMATETC));
+                }
+                if frelease.as_bool() {
+                    let mut medium = std::ptr::read(pmedium);
+                    windows::Win32::System::Ole::ReleaseStgMedium(&mut medium);
                 }
             }
             Ok(())
@@ -570,14 +637,18 @@ mod win {
 
     /// Runs the real OLE DoDragDrop with our virtual-file data object.
     /// MUST run on the UI thread (so OLE has accurate mouse/keyboard state).
-    pub fn run_ole_drag_object(data_object: IDataObject) -> AppResult<String> {
-        unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
+    pub fn run_ole_drag_object(state: Arc<DropOnDemandState>) -> AppResult<String> {
+        unsafe { OleInitialize(None) }
+            .map_err(|e| ApiError::new("DRAG_OLE_INIT", e.to_string()))?;
         let _ole_guard = OleGuard;
+        let ds: IDropSource = PakDropSource(state.clone()).into();
+        let data_object = make_drop_data_object(state);
         crate::win32::release_capture();
-        let ds: IDropSource = PakDropSource.into();
         let mut effect = DROPEFFECT_COPY;
         let hr = unsafe { DoDragDrop(&data_object, &ds, DROPEFFECT_COPY, &mut effect) };
-        if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_COPY.0) != 0 {
+        if hr.is_err() {
+            Err(ApiError::new("DRAG_OLE", format!("系统拖拽失败：{hr:?}")))
+        } else if hr == DRAGDROP_S_DROP && (effect.0 & DROPEFFECT_COPY.0) != 0 {
             Ok("Dropped".to_string())
         } else {
             Ok("Cancel".to_string())

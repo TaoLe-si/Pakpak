@@ -4,15 +4,18 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub struct SettingsManager {
-    path: PathBuf,
+    path: Option<PathBuf>,
     inner: Mutex<AppSettings>,
 }
 
 impl SettingsManager {
     pub fn load() -> Self {
+        Self::load_with_persistence(true)
+    }
+
+    pub fn load_with_persistence(persist: bool) -> Self {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         let dir = base.join("Pakpak");
-        let _ = fs::create_dir_all(&dir);
         let path = dir.join("settings.json");
         let mut settings = fs::read_to_string(&path)
             .ok()
@@ -22,7 +25,7 @@ impl SettingsManager {
             settings.associated_extensions = crate::detect::default_association_exts();
         }
         Self {
-            path,
+            path: persist.then_some(path),
             inner: Mutex::new(settings),
         }
     }
@@ -31,35 +34,67 @@ impl SettingsManager {
         self.inner.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
-    pub fn update(&self, next: AppSettings) -> AppSettings {
-        if let Ok(mut g) = self.inner.lock() {
-            *g = next.clone();
-        }
-        let _ = self.save_to_disk(&next);
-        next
+    // Only add_recent and clear_recent own the archive list. A settings dialog
+    // may still have a snapshot from before another task opened an archive.
+    pub fn update(&self, mut next: AppSettings) -> AppSettings {
+        self.modify(|current| {
+            next.recent_archives = std::mem::take(&mut current.recent_archives);
+            *current = next;
+        })
     }
 
-    fn save_to_disk(&self, s: &AppSettings) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+    fn modify(&self, change: impl FnOnce(&mut AppSettings)) -> AppSettings {
+        let mut current = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        change(&mut current);
+        if let Some(path) = &self.path {
+            if let Err(err) = Self::save_to_disk(path, &current) {
+                eprintln!("Pakpak settings: {err}");
+            }
         }
-        let data = serde_json::to_string_pretty(s).unwrap_or_else(|_| "{}".into());
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, data)?;
-        fs::rename(&tmp, &self.path).or_else(|_| fs::write(&self.path, fs::read(&tmp)?))
+        current.clone()
+    }
+
+    fn save_to_disk(path: &std::path::Path, s: &AppSettings) -> std::io::Result<()> {
+        let parent = path.parent().unwrap_or(std::path::Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut tmp, s)?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
 
     pub fn add_recent(&self, archive_path: &str) {
-        let mut s = self.get();
-        s.recent_archives.retain(|p| !p.eq_ignore_ascii_case(archive_path));
-        s.recent_archives.insert(0, archive_path.to_string());
-        s.recent_archives.truncate(20);
-        self.update(s);
+        self.modify(|s| {
+            s.recent_archives.retain(|p| !p.eq_ignore_ascii_case(archive_path));
+            s.recent_archives.insert(0, archive_path.to_string());
+            s.recent_archives.truncate(20);
+        });
     }
 
     pub fn clear_recent(&self) {
-        let mut s = self.get();
-        s.recent_archives.clear();
-        self.update(s);
+        self.modify(|s| s.recent_archives.clear());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_preferences_cannot_clear_or_resurrect_recent_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let manager = SettingsManager {
+            path: Some(path.clone()),
+            inner: Mutex::new(AppSettings::default()),
+        };
+        let stale = manager.get();
+        manager.add_recent("包.zip");
+        let saved = manager.update(stale);
+        assert_eq!(saved.recent_archives, ["包.zip"]);
+        manager.clear_recent();
+        manager.update(saved);
+        let stored: AppSettings = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(stored.recent_archives.is_empty());
     }
 }

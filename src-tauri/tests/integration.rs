@@ -34,6 +34,7 @@ fn default_settings() -> AppSettings {
 
 fn make_compress_req(sources: Vec<String>, dest: &Path, format: &str) -> CompressRequest {
     CompressRequest {
+        confirmed_outputs: Vec::new(),
         sources,
         dest_path: dest.to_string_lossy().to_string(),
         format: format.to_string(),
@@ -73,6 +74,368 @@ fn write_sample_tree(dir: &Path) -> (Vec<u8>, Vec<u8>) {
 fn compress_ok(req: &CompressRequest) {
     let res = compress_files(req, test_reporter(&req.task_id, "compress")).unwrap();
     assert!(!res.output_files.is_empty());
+}
+
+#[test]
+fn short_or_growing_sources_cannot_be_silently_padded_or_cut() {
+    use pakpak_lib::formats::{cpio::CpioWriter, tar::TarWriter};
+    for size in [2, 6] {
+        let mut tar = TarWriter::new(Vec::new());
+        let mut cpio = CpioWriter::new(Vec::new());
+        assert!(tar.add_file("a", size, 0, &mut &b"abc"[..]).is_err());
+        assert!(cpio.add_file("a", size, 0, &mut &b"abc"[..]).is_err());
+    }
+    let mut cpio = CpioWriter::new(Vec::new());
+    assert!(cpio.add_file("a", u32::MAX as u64 + 1, 0, &mut &b""[..]).is_err());
+}
+
+#[test]
+fn broken_tar_headers_and_truncated_payloads_are_rejected_by_both_readers() {
+    use pakpak_lib::formats::tar::{scan_tar_stream, TarWriter};
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("broken.tar");
+    let mut writer = TarWriter::new(Vec::new());
+    writer.add_file("file.txt", 7, 0, &mut &b"example"[..]).unwrap();
+    let archive = writer.finish().unwrap();
+    let mut bad_header = archive.clone();
+    bad_header[1] ^= 1;
+    for bad in [&archive[..515], &archive[..1050], &bad_header[..]] {
+        fs::write(&path, bad).unwrap();
+        assert!(open_archive_session(&SessionStore::new(), &path.to_string_lossy(), None, "auto").is_err());
+        assert!(scan_tar_stream(bad, "auto", |_, _| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn corrupt_zip_fails_integrity_check_extraction_and_drag_without_replacing_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("data.txt");
+    let dest = tmp.path().join("test.zip");
+    let payload = b"stored member with checksum";
+    fs::write(&src, payload).unwrap();
+    let mut req = make_compress_req(vec![src.to_string_lossy().into_owned()], &dest, "zip");
+    req.level = 0;
+    compress_ok(&req);
+    let mut damaged = fs::read(&dest).unwrap();
+    let offset = damaged.windows(payload.len()).position(|w| w == payload).unwrap();
+    damaged[offset] ^= 1;
+    fs::write(&dest, damaged).unwrap();
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+    let id = &view.session_id;
+    let settings = default_settings();
+    assert!(test_archive_session(&store, id, None, &settings, test_reporter("crc", "test")).is_err());
+    let err = extract_archive_session(&store, &make_extract_req(id, tmp.path()), &settings,
+        test_reporter("crc", "extract")).unwrap_err();
+    assert_eq!(err.code, "CHECKSUM_MISMATCH");
+    assert_eq!(fs::read(&src).unwrap(), payload);
+    let stage = tmp.path().join("drag");
+    assert!(pakpak_lib::engine::extract_for_drag_with_reporter(&store, id, &["data.txt".into()],
+        None, &stage, test_reporter("crc", "extract")).is_err());
+    assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn skip_and_rename_keep_a_file_created_during_extraction() {
+    use pakpak_lib::util::{create_staging_file, finalize_staging};
+    use std::io::Write;
+    for mode in ["skip", "rename"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("data");
+        let (mut file, stage) = create_staging_file(&path).unwrap();
+        file.write_all(b"staged").unwrap();
+        drop(file);
+        fs::write(&path, b"concurrent").unwrap();
+        let output = finalize_staging(&stage, &path, mode).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent");
+        assert!(!stage.exists());
+        if mode == "skip" {
+            assert!(output.is_none());
+        } else {
+            assert_eq!(fs::read(output.unwrap()).unwrap(), b"staged");
+        }
+    }
+}
+
+#[test]
+fn failed_or_cancelled_stream_preserves_existing_file() {
+    use pakpak_lib::formats::write_stream_entry;
+    struct CancelAtEof(Arc<ProgressReporter>);
+    impl std::io::Read for CancelAtEof {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("data.bin");
+    for size in [1, 9, 0] {
+        fs::write(&path, b"existing").unwrap();
+        let rep = test_reporter("short-read", "extract");
+        let mut input: Box<dyn std::io::Read> = if size == 0 {
+            Box::new(CancelAtEof(rep.clone()))
+        } else {
+            Box::new(&b"abc"[..])
+        };
+        let err = write_stream_entry(&mut input, "data.bin", false, Some(size), 0,
+            tmp.path(), "overwrite", &rep).unwrap_err();
+        assert_eq!(err.code, if size == 0 { "CANCELLED" } else { "SIZE_MISMATCH" });
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn extracting_never_replaces_the_open_archive_or_uses_an_outdated_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src/data.zip");
+    fs::create_dir(src.parent().unwrap()).unwrap();
+    fs::write(&src, b"member").unwrap();
+    let archive = tmp.path().join("data.zip");
+    compress_ok(&make_compress_req(vec![src.to_string_lossy().into_owned()], &archive, "zip"));
+    let original = fs::read(&archive).unwrap();
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &archive.to_string_lossy(), None, "auto").unwrap();
+    let run = |req: &ExtractRequest| extract_archive_session(&store, req, &default_settings(), test_reporter("extract", "extract"));
+    let mut req = make_extract_req(&view.session_id, tmp.path());
+    assert_eq!(run(&req).unwrap_err().code, "OUTPUT_IS_SOURCE");
+    assert_eq!(fs::read(&archive).unwrap(), original);
+    req.overwrite_mode = Some("skip".into());
+    let res = run(&req).unwrap();
+    assert_eq!((res.written_files, res.written_bytes, res.skipped_files), (0, 0, 1));
+    req.overwrite_mode = Some("rename".into());
+    assert_eq!(run(&req).unwrap().written_bytes, 6);
+    assert_eq!(fs::read(tmp.path().join("data (1).zip")).unwrap(), b"member");
+    req.selected_paths = vec!["data.zip".into(), "missing".into()];
+    assert_eq!(run(&req).unwrap_err().code, "ENTRY_NOT_FOUND");
+    req.selected_paths.clear();
+    fs::write(&archive, b"replacement").unwrap();
+    assert_eq!(run(&req).unwrap_err().code, "ARCHIVE_CHANGED");
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_extraction_target_keeps_the_old_file_and_releases_the_temp_file() {
+    use pakpak_lib::formats::write_stream_entry;
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("data.txt");
+    fs::write(&path, b"existing").unwrap();
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let write = || write_stream_entry(&mut &b"new"[..], "data.txt", false, Some(3),
+        0, tmp.path(), "overwrite", &test_reporter("locked", "extract"));
+    assert!(write().is_err());
+    drop(lock);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"existing");
+    write().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_second_volume_keeps_the_whole_old_set() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("data.bin");
+    let mut seed = 0x12345678u32;
+    let payload: Vec<u8> = (0..1_500_000).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as u8
+    }).collect();
+    fs::write(&src, payload).unwrap();
+    let first = tmp.path().join("test.7z.001");
+    let second = tmp.path().join("test.7z.002");
+    fs::write(&first, b"old 1").unwrap();
+    fs::write(&second, b"old 2").unwrap();
+    let mut req = make_compress_req(vec![src.to_string_lossy().into_owned()], &tmp.path().join("test.7z"), "7z");
+    req.volume_size_mb = 1;
+    req.level = 0;
+    req.confirmed_outputs = pakpak_lib::engine::compression_conflicts(&req).unwrap();
+    assert_eq!(req.confirmed_outputs.len(), 2);
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&second).unwrap();
+    assert!(compress_files(&req, test_reporter("split", "compress")).is_err());
+    drop(lock);
+    assert!(fs::read(&first).unwrap() == b"old 1");
+    assert_eq!(fs::read(&second).unwrap(), b"old 2");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+    assert_eq!(compress_files(&req, test_reporter("retry", "compress")).unwrap().output_files.len(), 2);
+    fs::write(&src, b"small").unwrap();
+    req.confirmed_outputs = pakpak_lib::engine::compression_conflicts(&req).unwrap();
+    let err = compress_files(&req, test_reporter("shorter", "compress")).unwrap_err();
+    assert_eq!(err.code, "STALE_VOLUMES");
+    assert_eq!(pakpak_lib::engine::compression_conflicts(&req).unwrap(), req.confirmed_outputs);
+}
+
+#[test]
+fn compression_requires_confirmation_of_the_current_file_and_valid_options() {
+    use pakpak_lib::engine::compression_conflicts;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("data.txt");
+    let dest = tmp.path().join("out.zip");
+    fs::write(&src, b"source").unwrap();
+    fs::write(&dest, b"existing").unwrap();
+    let mut req = make_compress_req(vec![src.to_string_lossy().into_owned()], &dest, "zip");
+    let run = |r: &CompressRequest| compress_files(r, test_reporter("existing", "compress"));
+    assert_eq!(run(&req).unwrap_err().code, "OUTPUT_CHANGED");
+    req.confirmed_outputs = compression_conflicts(&req).unwrap();
+    fs::write(&dest, b"changed after confirmation").unwrap();
+    assert_eq!(run(&req).unwrap_err().code, "OUTPUT_CHANGED");
+    assert_eq!(fs::read(&dest).unwrap(), b"changed after confirmation");
+    req.confirmed_outputs = compression_conflicts(&req).unwrap();
+    assert_eq!(run(&req).unwrap().written_files, 1);
+    req.format = "tar".into();
+    req.password = "must never be ignored".into();
+    assert_eq!(run(&req).unwrap_err().code, "INVALID_REQUEST");
+    req.password.clear();
+    req.format = "gz".into();
+    req.sources = vec![tmp.path().to_string_lossy().into_owned()];
+    assert_eq!(compression_conflicts(&req).unwrap_err().code, "INVALID_REQUEST");
+}
+
+#[test]
+fn compression_never_overwrites_an_input_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("existing.zip");
+    fs::write(&src, b"original bytes").unwrap();
+    for input in [src.as_path(), tmp.path()] {
+        let req = make_compress_req(vec![input.to_string_lossy().into_owned()], &src, "zip");
+        let err = compress_files(&req, test_reporter("same", "compress")).unwrap_err();
+        assert_eq!(err.code, "OUTPUT_IS_SOURCE");
+        assert_eq!(fs::read(&src).unwrap(), b"original bytes");
+    }
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn cancelled_compression_keeps_previous_archive_and_cleans_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("data.txt");
+    let dest = tmp.path().join("out.zip");
+    fs::write(&src, b"source").unwrap();
+    fs::write(&dest, b"previous archive").unwrap();
+    let req = make_compress_req(vec![src.to_string_lossy().into_owned()], &dest, "zip");
+    let rep = test_reporter("cancel", "compress");
+    rep.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(compress_files(&req, rep).unwrap_err().code, "CANCELLED");
+    assert_eq!(fs::read(&dest).unwrap(), b"previous archive");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn zip_update_preserves_unrelated_backup_and_contents() {
+    use pakpak_lib::formats::zip_engine::update_zip_atomic;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("数据.txt");
+    let dest = tmp.path().join("out.zip");
+    let backup = dest.with_extension("pakpak.bak");
+    fs::write(&src, b"original").unwrap();
+    fs::write(&backup, b"unrelated").unwrap();
+    compress_ok(&make_compress_req(vec![src.to_string_lossy().into_owned()], &dest, "zip"));
+    let rep = test_reporter("update", "compress");
+    let new_files = [(src.clone(), "second.txt".into(), 8, 0)];
+    update_zip_atomic(&dest, &new_files, &[], &[], 0, "", &rep).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
+    let rep = test_reporter("delete", "compress");
+    update_zip_atomic(&dest, &[], &[], &["数据.txt".into()], 5, "", &rep).unwrap();
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+    assert_eq!(view.entries.len(), 1);
+    assert_eq!(view.entries[0].path, "second.txt");
+    assert_eq!(view.entries[0].method, "Store");
+    assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn zip_deletion_uses_the_display_encoding_and_preserves_case_distinct_siblings() {
+    use pakpak_lib::formats::zip_engine::update_zip_with_encoding;
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("case.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&dest).unwrap());
+    writer.set_comment("archive comment").unwrap();
+    for name in ["Dir/Case.txt", "Dir/case.txt", "中文.txt"] {
+        writer.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        writer.write_all(name.as_bytes()).unwrap();
+    }
+    drop(writer.finish().unwrap());
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &dest.to_string_lossy(), None, "cp437").unwrap();
+    let encoded = view.entries.iter().find(|e| !e.is_dir && !e.path.contains('/')).unwrap();
+    assert_ne!(encoded.path, "中文.txt");
+    let rep = test_reporter("delete", "compress");
+    update_zip_with_encoding(&dest, &[], &[], &[encoded.path.clone(), "Dir/Case.txt".into()],
+        5, "", "cp437", &rep).unwrap();
+    let view = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+    assert_eq!(view.info.comment, "archive comment");
+    let names: Vec<_> = view.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.as_str()).collect();
+    assert_eq!(names, ["Dir/case.txt"]);
+}
+
+#[test]
+fn mixed_zip_password_prompt_precedes_writes_and_does_not_block_plain_selection() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("mixed.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&dest).unwrap());
+    writer.start_file("plain.txt", SimpleFileOptions::default()).unwrap();
+    writer.write_all(b"plain").unwrap();
+    let options = SimpleFileOptions::default().with_aes_encryption_bytes(zip::AesMode::Aes256, b"test");
+    writer.start_file("protected.txt", options).unwrap();
+    writer.write_all(b"private").unwrap();
+    drop(writer.finish().unwrap());
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+    let out = tmp.path().join("extracted");
+    let mut req = make_extract_req(&view.session_id, &out);
+    req.overwrite_mode = Some("rename".into());
+    let extract = |req: &ExtractRequest| {
+        extract_archive_session(&store, req, &default_settings(), test_reporter("zip", "extract"))
+    };
+    assert_eq!(extract(&req).unwrap_err().code, "PASSWORD_REQUIRED");
+    assert!(!out.join("plain.txt").exists());
+    req.selected_paths = vec!["plain.txt".into()];
+    assert_eq!(extract(&req).unwrap().written_files, 1);
+    req.selected_paths = vec!["protected.txt".into()];
+    req.password = Some("test".into());
+    assert_eq!(extract(&req).unwrap().written_files, 1);
+    assert_eq!(fs::read(out.join("protected.txt")).unwrap(), b"private");
+    assert_eq!(fs::read_dir(out).unwrap().count(), 2);
+}
+
+#[test]
+fn uncompressed_tar_preserves_selected_empty_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("tree");
+    fs::create_dir_all(src.join("empty")).unwrap();
+    fs::write(src.join("other.txt"), b"unselected").unwrap();
+    let dest = tmp.path().join("tree.tar");
+    compress_ok(&make_compress_req(vec![src.to_string_lossy().into_owned()], &dest, "tar"));
+    let store = SessionStore::new();
+    let view = open_archive_session(&store, &dest.to_string_lossy(), None, "auto").unwrap();
+    let out = tmp.path().join("out");
+    let mut req = make_extract_req(&view.session_id, &out);
+    req.selected_paths = vec!["tree/empty".into()];
+    extract_archive_session(&store, &req, &default_settings(), test_reporter("tar", "extract")).unwrap();
+    assert!(out.join("tree/empty").is_dir());
+    assert!(!out.join("tree/other.txt").exists());
+}
+
+#[test]
+fn cancelled_reader_is_not_retryable_and_keeps_error_code() {
+    use pakpak_lib::util::ProgressReader;
+    use std::io::Read;
+    let rep = test_reporter("cancel", "compress");
+    rep.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut reader = ProgressReader { inner: &b"data"[..], reporter: &rep };
+    let err = reader.read(&mut [0; 4]).unwrap_err();
+    assert_ne!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(pakpak_lib::errors::ApiError::from(err).code, "CANCELLED");
 }
 
 #[test]
@@ -127,7 +490,10 @@ fn sevenz_roundtrip_and_official_fixture_and_multivolume() {
 
     let settings = default_settings();
     let store = SessionStore::new();
-    assert!(open_archive_session(&store, &s7.to_string_lossy(), None, "auto").is_err(), "encrypted header must require password");
+    let missing = open_archive_session(&store, &s7.to_string_lossy(), None, "auto").unwrap_err();
+    assert_eq!(missing.code, "PASSWORD_REQUIRED", "{missing:?}");
+    let wrong = open_archive_session(&store, &s7.to_string_lossy(), Some("wrong"), "auto").unwrap_err();
+    assert!(matches!(wrong.code.as_str(), "BAD_PASSWORD" | "BAD_PASSWORD_OR_CORRUPT" | "CHECKSUM_MISMATCH"), "{wrong:?}");
     let view = open_archive_session(&store, &s7.to_string_lossy(), Some("7zpass"), "auto").unwrap();
     let out7 = tmp.path().join("out7");
     extract_archive_session(&store, &make_extract_req(&view.session_id, &out7), &settings, test_reporter("e7", "extract")).unwrap();
@@ -219,10 +585,16 @@ fn rar_roundtrip_real_winrar_fixtures_and_multivolume() {
     compress_ok(&req);
 
     let v_r = open_archive_session(&store, &rar_out.to_string_lossy(), Some("rarpw"), "auto").unwrap();
+    let count = test_archive_session(&store, &v_r.session_id, None, &settings, test_reporter("rt", "test")).unwrap();
+    assert_eq!(count, v_r.entries.iter().filter(|e| !e.is_dir).count());
     let out_own = tmp.path().join("out_own_rar");
     let mut ex_req = make_extract_req(&v_r.session_id, &out_own);
     ex_req.password = Some("rarpw".into());
-    extract_archive_session(&store, &ex_req, &settings, test_reporter("exr", "extract")).unwrap();
+    let full = extract_archive_session(&store, &ex_req, &settings, test_reporter("exr", "extract")).unwrap();
+    assert_eq!(full.written_files, count);
+    ex_req.overwrite_mode = Some("skip".into());
+    let skip = extract_archive_session(&store, &ex_req, &settings, test_reporter("exr-skip", "extract")).unwrap();
+    assert_eq!((skip.written_files, skip.written_bytes, skip.skipped_files), (0, 0, count));
     let f1 = find_file_named(&out_own, "hello.txt").unwrap();
     assert_eq!(fs::read(f1).unwrap(), t1);
     let f2 = find_file_named(&out_own, "data.bin").unwrap();
@@ -252,6 +624,10 @@ fn rar_roundtrip_real_winrar_fixtures_and_multivolume() {
     let first_rar = PathBuf::from(first_rar.expect("first RAR volume output"));
     assert!(mres.output_files.len() >= 2, "expected >=2 RAR volumes, got {:?}", mres.output_files);
     println!("RAR volume outputs (count={}): {:?}", mres.output_files.len(), mres.output_files);
+    mreq.confirmed_outputs = pakpak_lib::engine::compression_conflicts(&mreq).unwrap();
+    assert_eq!(mreq.confirmed_outputs.len(), mres.output_files.len());
+    let retry = compress_files(&mreq, test_reporter("rmv-retry", "compress")).unwrap();
+    assert_eq!(retry.output_files, mres.output_files);
 
     let v_m = open_archive_session(&store, &first_rar.to_string_lossy(), None, "auto").unwrap();
     assert!(v_m.info.multi_volume, "RAR multi-volume flag should be true");
@@ -703,6 +1079,14 @@ fn archive_drag_out_extracts_selected_files_and_folders_without_duplicates() {
     // 3. Empty selection must be rejected cleanly and staging cleaned up by caller
     let st3 = tmp.path().join("staging-3");
     assert!(pakpak_lib::engine::extract_for_drag(&store, &view.session_id, &[], None, &st3).is_err());
+    let err = pakpak_lib::engine::extract_for_drag(&store, &view.session_id,
+        &["docs".into(), "missing".into()], None, &st3).unwrap_err();
+    assert_eq!(err.code, "ENTRY_NOT_FOUND");
+    assert_eq!(fs::read_dir(&st3).unwrap().count(), 0);
+    fs::write(st3.join("unrelated"), b"keep").unwrap();
+    let err = pakpak_lib::engine::extract_for_drag(&store, &view.session_id, &["docs".into()], None, &st3).unwrap_err();
+    assert_eq!(err.code, "DRAG_STAGING_BUSY");
+    assert_eq!(fs::read(st3.join("unrelated")).unwrap(), b"keep");
 }
 
 #[cfg(windows)]
@@ -731,10 +1115,14 @@ fn drop_on_demand_does_not_extract_until_shell_requests_data_then_copies_to_targ
     let payload_a = b"On-drop extraction payload A".repeat(30);
     fs::write(src.join("docs/hello.txt"), &payload_a).unwrap();
     fs::write(src.join("root.txt"), b"root payload").unwrap();
+    for folder in ["a", "b"] {
+        fs::create_dir_all(src.join(folder)).unwrap();
+        fs::write(src.join(folder).join("同名.txt"), folder).unwrap();
+    }
 
     let archive = tmp.path().join("ondemand.zip");
     let creq = make_compress_req(
-        vec![src.join("docs").to_string_lossy().to_string(), src.join("root.txt").to_string_lossy().to_string()],
+        ["docs", "root.txt", "a", "b"].iter().map(|name| src.join(name).to_string_lossy().into_owned()).collect(),
         &archive, "zip",
     );
     compress_ok(&creq);
@@ -750,7 +1138,8 @@ fn drop_on_demand_does_not_extract_until_shell_requests_data_then_copies_to_targ
 
     let state = pakpak_lib::dragout::new_drop_state(
         store.clone(), view.session_id.clone(),
-        vec!["docs".into(), "root.txt".into()], None, staging.clone(), reporter.clone(),
+        vec!["docs".into(), "docs/hello.txt".into(), "root.txt".into(), "a/同名.txt".into(), "b/同名.txt".into()],
+        None, staging.clone(), reporter.clone(),
     ).unwrap();
 
     // 1. Before any drop: NO extraction has happened (staging is empty!)
@@ -769,6 +1158,9 @@ fn drop_on_demand_does_not_extract_until_shell_requests_data_then_copies_to_targ
     let fmt_hdrop = FORMATETC { cfFormat: 15, ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: 1 };
     assert_ne!(unsafe { data_object.QueryGetData(&fmt_hdrop) }.0, 0, "CF_HDROP must not be advertised by virtual drop object");
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "QueryGetData must NOT trigger extraction");
+    let probe = FORMATETC { tymed: 13, ..fmt_contents };
+    assert!(unsafe { data_object.GetData(&probe) }.is_err(), "hover must not read the archive");
+    assert!(state.cached_result().is_none());
 
     // 3. Real Shell drop target for a destination folder -> Drop calls GetData -> extracts ON DEMAND
     unsafe { let _ = OleInitialize(Some(std::ptr::null_mut())); }
@@ -785,16 +1177,28 @@ fn drop_on_demand_does_not_extract_until_shell_requests_data_then_copies_to_targ
     let pt = windows::Win32::Foundation::POINTL { x: 10, y: 10 };
     let ks = MODIFIERKEYS_FLAGS(1);
     unsafe { drop_target.DragEnter(&data_object, ks, pt, &mut effect) }.expect("DragEnter");
-    assert!(effect.0 != 0, "shell refused CF_HDROP data object at DragEnter");
+    assert!(effect.0 != 0, "shell refused virtual files at DragEnter");
     // Still no extraction after DragEnter/DragOver (metadata-only virtual formats)
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0, "DragEnter must NOT extract");
     assert!(state.cached_result().is_none(), "DragEnter must NOT trigger archive extraction");
+    state.begin_drop();
     unsafe { drop_target.Drop(&data_object, ks, pt, &mut effect) }.expect("Drop");
 
     // 4. After Drop: files extracted to staging AND copied by shell into target folder
     assert!(staging.join("docs").join("hello.txt").is_file(), "staging extraction missing after drop");
     assert_eq!(fs::read(target_dir.join("docs").join("hello.txt")).unwrap(), payload_a, "nested file not copied to target");
     assert_eq!(fs::read(target_dir.join("root.txt")).unwrap(), b"root payload", "root file not copied to target");
+    assert!(target_dir.join("docs/sub").is_dir());
+    assert!(!target_dir.join("hello.txt").exists());
+    assert_eq!(fs::read(target_dir.join("同名.txt")).unwrap(), b"a");
+    assert_eq!(fs::read(target_dir.join("同名 (1).txt")).unwrap(), b"b");
+    // A later stream request must surface a vanished temporary file, even
+    // though the extraction itself was cached as successful.
+    let member = state.descriptors[file_idx as usize].entry_path.as_ref().unwrap();
+    fs::remove_file(staging.join(member)).unwrap();
+    assert!(unsafe { data_object.GetData(&probe) }.is_err());
+    assert_eq!(state.cached_result().unwrap().unwrap_err().0, "DRAG_STREAM");
+    drop((drop_target, item, data_object));
     unsafe { OleUninitialize(); }
 }
 
@@ -826,4 +1230,12 @@ fn drop_on_demand_cancel_extracts_nothing() {
     assert_eq!(unsafe { data_object.QueryGetData(&fmt) }.0, 0);
     assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
     assert!(state.cached_result().is_none(), "cancelled drag must not have extracted anything");
+    reporter.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    state.begin_drop();
+    let contents = windows::Win32::System::Com::FORMATETC {
+        cfFormat: pakpak_lib::dragout::cf_filecontents(), lindex: 0, tymed: 13, ..fmt
+    };
+    assert!(unsafe { data_object.GetData(&contents) }.is_err());
+    assert_eq!(state.cached_result().unwrap().unwrap_err().0, "CANCELLED");
+    assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
 }

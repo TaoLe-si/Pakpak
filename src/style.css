@@ -1040,9 +1040,6 @@ button {
   margin: 0 12px;
   flex-shrink: 0;
 }
-.status-divider:empty {
-  display: none;
-}
 .status-encoding {
   font-size: 11.5px;
   color: var(--text-muted);
@@ -1678,7 +1675,7 @@ input[type="range"] {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  z-index: 2500;
+  z-index: 950;
   pointer-events: none;
 }
 .task-card {
@@ -1699,6 +1696,7 @@ input[type="range"] {
   margin-bottom: 8px;
 }
 .task-title {
+  min-width: 0;
   font-size: 13px;
   font-weight: 600;
   display: flex;

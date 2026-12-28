@@ -77,10 +77,6 @@ impl CodecKind {
     }
 }
 
-fn io_invalid(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
-}
-
 // ---- Pure-Rust lzma-rust2 std implementations ----
 
 // ---- Generic bounded channel pipe for pull-based encoders ----

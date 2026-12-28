@@ -1,4 +1,7 @@
 import "./style.css";
+import { dragOutcome, needsPassword, openForExtraction } from "./archiveFlow";
+import { TaskList, statusTask, type TaskUiState } from "./tasks";
+import { summarizeSelection } from "./selection";
 import { openFluentSelectById } from "./select";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -22,9 +25,9 @@ import {
   parentLocalPath,
 } from "./format";
 import {
+  addDroppedSources,
   askPassword,
   confirmAction,
-  defaultCompressOutputPath,
   genTaskId,
   hasOpenModals,
   promptText,
@@ -37,7 +40,6 @@ import type {
   AppSettings,
   ArchiveInfo,
   ArchiveSessionView,
-  CompressRequest,
   DriveInfo,
   EntryInfo,
   ExtractRequest,
@@ -63,6 +65,7 @@ interface TabState {
   archivePath: string;
   sessionId: string;
   password: string;
+  pendingDragPassword?: { sessionId: string; value: string };
   archiveInfo: ArchiveInfo | null;
   entries: EntryInfo[];
   innerPrefix: string;
@@ -98,15 +101,7 @@ interface RowItem {
   local?: LocalEntry;
 }
 
-interface TaskUiState {
-  id: string;
-  title: string;
-  phase: string;
-  last: TaskProgress | null;
-  startedAt: number;
-  dismissed: boolean;
-  hideTimer?: number;
-}
+const tasks = new TaskList(renderTaskCards);
 
 const state = {
   tabs: [] as TabState[],
@@ -120,7 +115,6 @@ const state = {
   compact: false,
   detailsPane: false,
   fileClipboard: { paths: [] as string[], cut: false },
-  taskUi: new Map<string, TaskUiState>(),
   recentLimit: 8,
 };
 
@@ -341,6 +335,10 @@ async function loadLocalIntoTab(t: TabState, path: string, push = true): Promise
     t.totalCount = listing.totalCount;
     t.hiddenCount = listing.hiddenCount;
     t.archiveInfo = null;
+    t.archivePath = "";
+    t.sessionId = "";
+    t.password = "";
+    t.pendingDragPassword = undefined;
     t.entries = [];
     t.innerPrefix = "";
     t.selected.clear();
@@ -372,6 +370,18 @@ function navigateLocalInActive(path: string, newTab = false): void {
   } else {
     const t = activeTab();
     void loadLocalIntoTab(t, path, true);
+  }
+}
+
+function rememberRecent(path: string): void {
+  const settings = state.settings;
+  if (!settings) return;
+  const other = settings.recentArchives.filter((p) => p.toLowerCase() !== path.toLowerCase());
+  settings.recentArchives = [path, ...other].slice(0, 20);
+  renderSidebar();
+  if (activeTab().kind === "home") {
+    renderHomeView();
+    renderStatusBar();
   }
 }
 
@@ -438,6 +448,7 @@ async function openArchiveFlow(
         t.password = pwd || "";
         t.archiveInfo = view.info;
         t.entries = view.entries;
+        rememberRecent(view.info.path);
         t.innerPrefix = opts?.innerPrefix ?? "";
         t.selected.clear();
         t.anchorKey = null;
@@ -449,13 +460,7 @@ async function openArchiveFlow(
       } catch (e) {
         const code = errCode(e);
         const msg = errMessage(e);
-        const isPwd =
-          code === "PASSWORD_REQUIRED" ||
-          code === "BAD_PASSWORD" ||
-          code === "BAD_PASSWORD_OR_CORRUPT" ||
-          code === "CHECKSUM_MISMATCH" ||
-          msg.includes("密码") ||
-          msg.toLowerCase().includes("password");
+        const isPwd = needsPassword(code, !!pwd);
         if (!isPwd) {
           toast(msg, "error");
           // Clean up newly created empty archive tab on failure
@@ -840,6 +845,9 @@ function renderRowsWindow(resetScroll = false): void {
   el("home-view").classList.toggle("hidden", !isHome);
 
   if (isHome) {
+    currentDisplayRows = [];
+    rowIndexByKey.clear();
+    renderToolbarState();
     renderHomeView();
     renderStatusBar(0, 0, 0);
     renderDetailsPane();
@@ -954,7 +962,9 @@ function renderStatusBarSelectionOnly(): void {
   }
   divEl.classList.remove("hidden");
   const selRows = currentDisplayRows.filter((r) => sel.has(r.key));
-  const sumSize = selRows.reduce((acc, r) => acc + (r.isDir ? 0 : r.size), 0);
+  const sumSize = t.kind === "archive" && selRows.some((r) => r.isDir)
+    ? summarizeSelection(t.entries, sel).bytes
+    : selRows.reduce((acc, r) => acc + (r.isDir ? 0 : r.size), 0);
   let text = `已选择 ${sel.size} 个 · ${formatBytes(sumSize)}`;
   if (sel.size === 1 && selRows.length === 1) {
     const r = selRows[0];
@@ -1130,7 +1140,7 @@ function renderDetailsPane(): void {
     `;
     pane.innerHTML = bodyHtmlPlaceholder + content;
     bindDetailsCommon(pane);
-    pane.querySelector("#pv-extract-all")?.addEventListener("click", () => void openExtractDialogFlow());
+    pane.querySelector("#pv-extract-all")?.addEventListener("click", () => void openExtractDialogFlow("all"));
     pane.querySelector("#pv-reveal-arc")?.addEventListener("click", () => api.revealPath(a.path));
     return;
   }
@@ -1404,7 +1414,7 @@ async function activateRow(r: RowItem): Promise<void> {
           } catch (e) {
             const code = errCode(e);
             const msg = errMessage(e);
-            if (code === "PASSWORD_REQUIRED" || code === "BAD_PASSWORD" || code === "BAD_PASSWORD_OR_CORRUPT" || msg.includes("密码")) {
+            if (needsPassword(code, !!pwd || r.encrypted)) {
               const entered = await askPassword(r.name, pwd ? "内层压缩包密码错误或需要密码" : "内层压缩包已加密，请输入密码");
               if (!entered) break;
               pwd = entered;
@@ -1444,18 +1454,16 @@ async function openArchiveEntryWithSystem(entryPath: string): Promise<void> {
     await api.openEntrySystem(t.sessionId, entryPath, t.password || null);
   } catch (e) {
     const code = errCode(e);
-    if (code === "PASSWORD_REQUIRED" || code === "BAD_PASSWORD" || code === "BAD_PASSWORD_OR_CORRUPT") {
+    if (needsPassword(code, !!t.archiveInfo?.encrypted)) {
       const pwd = await askPassword(baseName(entryPath), code !== "PASSWORD_REQUIRED" ? "密码错误，请重试" : "");
       if (pwd) {
         try {
-          t.password = pwd;
           await api.openEntrySystem(t.sessionId, entryPath, pwd);
+          t.password = pwd;
           return;
         } catch (e2) {
           toast(errMessage(e2), "error");
           return;
-        } finally {
-          loadingDone();
         }
       }
     } else {
@@ -1526,12 +1534,14 @@ async function openCompressDialogFlow(presetSources?: string[], defaultDirOverri
     settings: state.settings,
   });
   if (!req) return;
-  registerTaskUi(req.taskId, `压缩到 ${baseName(req.destPath)}`, "compress");
+  tasks.start(req.taskId, `压缩到 ${baseName(req.destPath)}`, "compress");
   loadingStart();
   try {
     const res = await api.compressArchive(req);
+    tasks.finish(req.taskId, true, "压缩完成", res.destPath);
+    rememberRecent(res.destPath);
     // Refresh local view if output written inside current folder
-    if (t.kind === "local") await refreshCurrentTab(false);
+    if (t === activeTab() && t.kind === "local") await refreshCurrentTab(false);
     toast(`压缩完成，共写入 ${res.writtenFiles} 个文件（原始大小 ${formatBytes(res.writtenBytes)}）`, "success", {
       label: "打开压缩包",
       onClick: () => {
@@ -1539,6 +1549,7 @@ async function openCompressDialogFlow(presetSources?: string[], defaultDirOverri
       },
     });
   } catch (e) {
+    failTask(req.taskId, e);
     if (errCode(e) === "CANCELLED") toast("压缩已取消", "info");
     else toast("压缩失败：" + errMessage(e), "error");
   } finally {
@@ -1550,35 +1561,29 @@ function defaultCompressFormatSmart(): string {
   return state.settings?.defaultCompressFormat || "7z";
 }
 
-async function openExtractDialogFlow(overridePaths?: string[]): Promise<void> {
+async function openExtractDialogFlow(overridePaths?: string[] | "all"): Promise<void> {
   const t = activeTab();
   if (t.kind !== "archive" || !t.archiveInfo) return;
-  const paths = overridePaths ?? (t.selected.size > 0 ? Array.from(t.selected) : []);
-  const wantAllUnderInner = paths.length === 0;
-  const chosenEntries = t.entries.filter((e) => {
-    if (e.isDir) return false;
-    if (!wantAllUnderInner) {
-      return paths.some((p) => e.path === p || e.path.startsWith(p + "/"));
-    }
-    return t.innerPrefix ? e.path.startsWith(t.innerPrefix + "/") : true;
-  });
-  const totalBytes = chosenEntries.reduce((a, e) => a + e.size, 0);
+  const paths = overridePaths === "all" ? [] : overridePaths ?? Array.from(t.selected);
+  const innerPrefix = paths.length || overridePaths === "all" ? "" : t.innerPrefix;
+  const selection = summarizeSelection(t.entries, new Set(paths), innerPrefix);
   const baseDest = computeBaseDest(t.archivePath);
-  const summary = `已选择 ${chosenEntries.length} 个文件（共 ${formatBytes(totalBytes)}）${wantAllUnderInner ? (t.innerPrefix ? " · 当前目录：" + t.innerPrefix : " · 全部内容") : ""}`;
+  const scope = paths.length ? "" : innerPrefix ? " · 当前目录：" + innerPrefix : " · 全部内容";
+  const summary = `已选择 ${selection.files} 个文件（共 ${formatBytes(selection.bytes)}）${scope}`;
 
   const result = await showExtractModal({
     archiveLabel: t.archiveInfo.fileName,
     defaultDest: baseDest,
     settings: state.settings!,
     summaryText: summary,
-    encrypted: t.archiveInfo.encrypted && !t.password,
+    encrypted: selection.encrypted && !t.password,
   });
   if (!result) return;
 
   await runExtractArchiveInto(t.sessionId, t.archivePath, {
     destDir: result.destDir,
     selectedPaths: paths,
-    innerPrefix: wantAllUnderInner ? t.innerPrefix : "",
+    innerPrefix,
     folderMode: result.folderMode,
     overwriteMode: result.overwriteMode,
     password: result.password || t.password || null,
@@ -1586,21 +1591,13 @@ async function openExtractDialogFlow(overridePaths?: string[]): Promise<void> {
     titleLabel: t.archiveInfo.fileName,
     archiveEncrypted: t.archiveInfo.encrypted,
   });
-  t.password = result.password || t.password;
-  if (!result.openAfter && !state.detailsPane) {
-    // Keep current tab state untouched; status bar reflects toast
-  }
 }
 
 async function quickExtractActiveArchive(forceSeparateFolder = false): Promise<void> {
   const t = activeTab();
   if (t.kind !== "archive") return;
   const baseDest = computeBaseDest(t.archivePath);
-  const folderModeOverride = forceSeparateFolder
-    ? "separate"
-    : state.settings?.extractDirMode === "ask"
-      ? null
-      : null;
+  const folderModeOverride = forceSeparateFolder ? "separate" : null;
   const selectedPaths = t.selected.size > 0 ? Array.from(t.selected) : [];
 
   if (!forceSeparateFolder && state.settings?.extractDirMode === "ask") {
@@ -1638,11 +1635,13 @@ async function runExtractArchiveInto(
 ): Promise<boolean> {
   let pwd = opts.password || null;
   const taskId = genTaskId("extract");
-  registerTaskUi(taskId, `解压 ${opts.titleLabel}`, "extract");
+  const tab = state.tabs.find((t) => t.kind === "archive" && t.sessionId === sessionId);
+  let reopened = false;
   loadingStart();
 
   try {
     for (let attempt = 0; attempt < 6; attempt++) {
+      tasks.start(taskId, `解压 ${opts.titleLabel}`, "extract");
       const req: ExtractRequest = {
         sessionId,
         destDir: opts.destDir,
@@ -1656,6 +1655,8 @@ async function runExtractArchiveInto(
       };
       try {
         const res = await api.extractArchive(req);
+        tasks.finish(taskId, true, "解压完成", res.destDir);
+        if (tab?.sessionId === sessionId && pwd) tab.password = pwd;
         toast(`解压完成：${res.writtenFiles} 个文件已写入（跳过 ${res.skippedFiles} 项）`, "success", {
           label: "打开目录",
           onClick: () => {
@@ -1668,33 +1669,41 @@ async function runExtractArchiveInto(
         const code = errCode(e);
         const msg = errMessage(e);
         if (code === "CANCELLED") {
+          failTask(taskId, e);
           toast("解压已取消", "info");
           return false;
         }
-        if (code === "SESSION_EXPIRED") {
+        if (code === "SESSION_EXPIRED" && !reopened) {
+          reopened = true;
           // Reopen session silently and retry once with same req
           try {
             const v = await api.openArchive(archivePath, pwd);
+            if (tab?.sessionId === sessionId) {
+              tab.sessionId = v.sessionId;
+              tab.archiveInfo = v.info;
+              tab.entries = v.entries;
+              if (tab === activeTab()) renderAll();
+            }
             sessionId = v.sessionId;
-            req.sessionId = v.sessionId;
             attempt--;
             continue;
-          } catch {
-            toast(msg, "error");
+          } catch (openError) {
+            failTask(taskId, openError);
+            toast(errMessage(openError), "error");
             return false;
           }
         }
-        const pwdRelated =
-          code === "PASSWORD_REQUIRED" ||
-          code === "BAD_PASSWORD" ||
-          code === "BAD_PASSWORD_OR_CORRUPT" ||
-          (opts.archiveEncrypted && (code === "CHECKSUM_MISMATCH" || code === "CHECKSUM_OR_PASSWORD"));
-        if (pwdRelated) {
+        const pwdRelated = needsPassword(code, opts.archiveEncrypted);
+        if (pwdRelated && attempt < 5) {
           const entered = await askPassword(opts.titleLabel, pwd ? "密码错误或校验失败，请重新输入密码" : "请输入解压密码");
-          if (!entered) return false;
+          if (!entered) {
+            tasks.dismiss(taskId);
+            return false;
+          }
           pwd = entered;
           continue;
         }
+        failTask(taskId, e);
         toast("解压失败：" + msg, "error");
         return false;
       }
@@ -1705,7 +1714,18 @@ async function runExtractArchiveInto(
   }
 }
 
-// Type-safe helper augmentation avoidance for small inline field check
+async function openQuickExtraction(path: string) {
+  const name = baseName(path);
+  try {
+    return await openForExtraction(
+      (pwd) => api.openArchive(path, pwd),
+      (retry) => askPassword(name, retry ? "密码错误或校验失败，请重新输入密码" : "压缩包已加密，请输入解压密码"),
+    );
+  } catch (err) {
+    toast(`${name}：${errMessage(err)}`, "error");
+    return null;
+  }
+}
 
 async function extractSelectedLocalArchives(forceSeparateFolder = false): Promise<void> {
   const t = activeTab();
@@ -1713,27 +1733,9 @@ async function extractSelectedLocalArchives(forceSeparateFolder = false): Promis
   const candidates = t.localEntries.filter((l) => t.selected.has(l.path) && l.isArchive);
   if (candidates.length === 0) return;
   for (const item of candidates) {
-    // Open session in background to get sessionId & info
-    let view: ArchiveSessionView | null = null;
-    let pwd: string | null = null;
-    try {
-      view = await api.openArchive(item.path, null);
-    } catch (e) {
-      if (errCode(e) === "PASSWORD_REQUIRED") {
-        const p = await askPassword(item.name);
-        if (!p) continue;
-        pwd = p;
-        try {
-          view = await api.openArchive(item.path, pwd);
-        } catch (e2) {
-          toast(errMessage(e2), "error");
-          continue;
-        }
-      } else {
-        toast(`${item.name}：${errMessage(e)}`, "error");
-        continue;
-      }
-    }
+    const opened = await openQuickExtraction(item.path);
+    if (!opened) continue;
+    const { view, pwd } = opened;
     await runExtractArchiveInto(view.sessionId, item.path, {
       destDir: t.localPath,
       selectedPaths: [],
@@ -1775,17 +1777,20 @@ async function addToZipFlow(): Promise<void> {
   const sources = await pickLocalFiles();
   if (sources.length === 0) return;
   const taskId = genTaskId("addzip");
-  registerTaskUi(taskId, `向 ${t.archiveInfo.fileName} 添加文件`, "compress");
+  tasks.start(taskId, `向 ${t.archiveInfo.fileName} 添加文件`, "compress");
   loadingStart();
   try {
-    const view = await api.addFilesToZip(t.sessionId, sources, state.settings?.compressLevel || 5, t.password || "", taskId);
+    const view = await api.addFilesToZip(t.sessionId, sources, state.settings?.compressLevel ?? 5, t.password, taskId);
+    tasks.finish(taskId, true, "ZIP 更新完成", view.info.path);
     t.sessionId = view.sessionId;
     t.entries = view.entries;
     t.archiveInfo = view.info;
     toast("已添加到 ZIP 压缩包（未修改的原有文件未重复压缩）", "success");
     renderAll();
   } catch (e) {
-    toast("添加失败：" + errMessage(e), "error");
+    failTask(taskId, e);
+    if (errCode(e) === "CANCELLED") toast("添加已取消", "info");
+    else toast("添加失败：" + errMessage(e), "error");
   } finally {
     loadingDone();
   }
@@ -1794,29 +1799,30 @@ async function addToZipFlow(): Promise<void> {
 async function runTestArchiveFlow(): Promise<void> {
   const t = activeTab();
   if (t.kind !== "archive") return;
+  const sessionId = t.sessionId;
+  const label = t.archiveInfo?.fileName || "压缩包";
   const taskId = genTaskId("test");
-  registerTaskUi(taskId, `测试 ${t.archiveInfo?.fileName || "压缩包"}`, "test");
-  try {
-    const n = await api.testArchive(t.sessionId, t.password || null, taskId);
-    toast(`完整性测试通过：共检查 ${n} 个文件，未发现错误`, "success");
-  } catch (e) {
-    const code = errCode(e);
-    if (code === "CANCELLED") toast("测试已取消", "info");
-    else if (code === "PASSWORD_REQUIRED" || code === "BAD_PASSWORD" || code === "BAD_PASSWORD_OR_CORRUPT") {
-      const pwd = await askPassword(t.archiveInfo?.fileName || "", "需要正确密码才能校验全部加密条目");
-      if (pwd) {
-        t.password = pwd;
-        const tid2 = genTaskId("test");
-        registerTaskUi(tid2, `测试 ${t.archiveInfo?.fileName || "压缩包"}`, "test");
-        try {
-          const n = await api.testArchive(t.sessionId, pwd, tid2);
-          toast(`完整性测试通过：${n} 个文件校验正常`, "success");
-        } catch (e2) {
-          toast("完整性测试失败：" + errMessage(e2), "error");
-        }
+  let pwd = t.password || null;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    tasks.start(taskId, `测试 ${label}`, "test");
+    try {
+      const n = await api.testArchive(sessionId, pwd, taskId);
+      if (t.sessionId === sessionId && pwd) t.password = pwd;
+      tasks.finish(taskId, true, "完整性测试通过");
+      toast(`完整性测试通过：共检查 ${n} 个文件，未发现错误`, "success");
+      return;
+    } catch (e) {
+      const code = errCode(e);
+      if (attempt < 5 && needsPassword(code, !!t.archiveInfo?.encrypted)) {
+        pwd = await askPassword(label, "需要正确密码才能校验全部加密条目");
+        if (pwd) continue;
+        tasks.dismiss(taskId);
+        return;
       }
-    } else {
-      toast("完整性测试发现问题：" + errMessage(e), "error");
+      failTask(taskId, e);
+      if (code === "CANCELLED") toast("测试已取消", "info");
+      else toast("完整性测试失败：" + errMessage(e), "error");
+      return;
     }
   }
 }
@@ -1910,9 +1916,12 @@ async function deleteSelectedFlow(): Promise<void> {
     }
     const ok = await confirmAction("从 ZIP 中删除条目", `确定从压缩包内移除选中的 <b>${paths.length}</b> 项吗？此操作会重写压缩包。`, "删除条目", true);
     if (!ok) return;
+    const taskId = genTaskId("delzip");
+    tasks.start(taskId, `从 ${t.archiveInfo.fileName} 删除条目`, "compress");
     loadingStart();
     try {
-      const view = await api.deleteEntriesFromZip(t.sessionId, paths, state.settings?.compressLevel || 5, t.password || "", genTaskId("delzip"));
+      const view = await api.deleteEntriesFromZip(t.sessionId, paths, state.settings?.compressLevel ?? 5, t.password, taskId);
+      tasks.finish(taskId, true, "ZIP 更新完成", view.info.path);
       t.sessionId = view.sessionId;
       t.entries = view.entries;
       t.archiveInfo = view.info;
@@ -1920,7 +1929,9 @@ async function deleteSelectedFlow(): Promise<void> {
       toast("已从 ZIP 中移除所选条目", "success");
       renderAll();
     } catch (e) {
-      toast("删除失败：" + errMessage(e), "error");
+      failTask(taskId, e);
+      if (errCode(e) === "CANCELLED") toast("删除已取消", "info");
+      else toast("删除失败：" + errMessage(e), "error");
     } finally {
       loadingDone();
     }
@@ -2065,22 +2076,12 @@ async function refreshDrivesAndRecent(): Promise<void> {
 
 // ---------------- Progress Cards ----------------
 
-function registerTaskUi(id: string, title: string, phase: string): void {
-  state.taskUi.set(id, {
-    id,
-    title,
-    phase,
-    last: null,
-    startedAt: Date.now(),
-    dismissed: false,
-  });
-  // Keep only last 4 visible task cards
-  const visible = Array.from(state.taskUi.values()).filter((x) => !x.dismissed);
-  if (visible.length > 4) {
-    visible.sort((a, b) => a.startedAt - b.startedAt);
-    for (let i = 0; i < visible.length - 4; i++) visible[i].dismissed = true;
-  }
-  renderTaskCards();
+function failTask(id: string, err: unknown): void {
+  tasks.finish(id, false, errCode(err) === "CANCELLED" ? "操作已取消" : errMessage(err));
+}
+
+function cancelTask(id: string): void {
+  void tasks.cancel(id, api.cancelTask).catch((err) => toast("无法取消任务：" + errMessage(err), "error"));
 }
 
 const taskCardNodes = new Map<string, HTMLDivElement>();
@@ -2092,10 +2093,7 @@ function setText(el: HTMLElement, s: string): void {
 
 function renderTaskCards(): void {
   const root = el("task-root");
-  const items = Array.from(state.taskUi.values())
-    .filter((t) => !t.dismissed)
-    .sort((a, b) => a.startedAt - b.startedAt)
-    .slice(-4);
+  const items = tasks.visible();
 
   if (!taskCardsDelegated) {
     taskCardsDelegated = true;
@@ -2103,12 +2101,9 @@ function renderTaskCards(): void {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button");
       if (!btn) return;
       if (btn.dataset.taskCancel) {
-        api.cancelTask(btn.dataset.taskCancel);
-        btn.disabled = true;
-        btn.textContent = "正在取消…";
+        cancelTask(btn.dataset.taskCancel);
       } else if (btn.dataset.taskDismiss) {
-        state.taskUi.delete(btn.dataset.taskDismiss);
-        renderTaskCards();
+        tasks.dismiss(btn.dataset.taskDismiss);
       } else if (btn.dataset.taskOpen) {
         const out = btn.dataset.out || "";
         if (btn.dataset.phase === "extract") api.openSystem(out);
@@ -2153,7 +2148,6 @@ function renderTaskCards(): void {
     const success = last?.success ?? false;
     const pct = done && success ? 100 : last ? last.percent : 0;
     const indet = !done && (!last || last.total === 0);
-    const phaseName = t.phase === "extract" ? "正在解压" : t.phase === "compress" ? "正在压缩" : "正在测试";
 
     const q = <T extends HTMLElement = HTMLElement>(sel: string) => cardEl.querySelector<T>(sel)!;
     const titleEl = q('[data-tc="title"]');
@@ -2168,7 +2162,7 @@ function renderTaskCards(): void {
 
     const titleText = done
       ? success
-        ? (t.phase === "extract" ? "解压完成" : t.phase === "compress" ? "压缩完成" : "测试完成")
+        ? last?.message || "操作完成"
         : last?.message === "操作已取消"
           ? "已取消"
           : "操作未完成"
@@ -2221,6 +2215,11 @@ function renderTaskCards(): void {
         (done ? `<button class="btn sm" data-task-dismiss="${escapeHtml(t.id)}">关闭</button>` : "");
     }
 
+    const cancel = actEl.querySelector<HTMLButtonElement>("[data-task-cancel]");
+    if (cancel) {
+      cancel.disabled = t.cancelling;
+      setText(cancel, t.cancelling ? "正在取消…" : "取消");
+    }
     if (root.children[idx] !== card) {
       root.insertBefore(card, root.children[idx] || null);
     }
@@ -2229,16 +2228,13 @@ function renderTaskCards(): void {
   updateStatusTaskBar(items);
 }
 
-function updateStatusTaskBar(items: Array<{ id: string; title: string; phase: string; last: TaskProgress | null }>): void {
-  const box = document.getElementById("status-task");
-  if (!box) return;
-  const running = items.filter((t) => !(t.last?.done));
-  if (running.length === 0) {
+function updateStatusTaskBar(items: TaskUiState[]): void {
+  const box = el("status-task");
+  const cur = statusTask(items);
+  if (!cur) {
     box.classList.add("hidden");
     return;
   }
-  running.sort((a, b) => (a.phase === "extract" ? -1 : 0) - (b.phase === "extract" ? -1 : 0));
-  const cur = running[running.length - 1];
   const last = cur.last;
   const pct = last ? Math.max(0, Math.min(100, last.percent)) : 0;
   const indet = !last || last.total === 0;
@@ -2256,8 +2252,8 @@ function updateStatusTaskBar(items: Array<{ id: string; title: string; phase: st
       : "";
   const btn = document.getElementById("status-task-cancel") as HTMLButtonElement | null;
   if (btn) {
-    btn.disabled = false;
-    btn.textContent = "取消";
+    btn.disabled = cur.cancelling;
+    setText(btn, cur.cancelling ? "正在取消…" : "取消");
     btn.dataset.taskId = cur.id;
   }
 }
@@ -2373,6 +2369,10 @@ async function extractSelectedLocalArchivesDialogFallback(paths: string[]): Prom
 
 function wireEvents(): void {
   const win = getCurrentWindow();
+  const cancel = el<HTMLButtonElement>("status-task-cancel");
+  cancel.addEventListener("click", () => {
+    if (cancel.dataset.taskId) cancelTask(cancel.dataset.taskId);
+  });
 
   // Window controls
   el("win-min").addEventListener("click", () => void win.minimize());
@@ -2721,7 +2721,7 @@ function wireEvents(): void {
   // Virtualized list scrolling & selection
   el("list-viewport").addEventListener("scroll", () => renderVisibleSlice(), { passive: true });
   el("list-rows").addEventListener("click", (e) => {
-    if (Date.now() < suppressClickUntil) return;
+    if (suppressDragClick) return;
     const rowEl = (e.target as HTMLElement).closest<HTMLElement>(".file-row");
     const t = activeTab();
     if (!rowEl) {
@@ -2783,7 +2783,9 @@ function wireEvents(): void {
 
   // Drag files / folders OUT of an archive into Explorer / Desktop / any folder window
   el("list-rows").addEventListener("mousedown", (e) => {
-    if (e.button !== 0) return;
+    pendingArchiveDrag = null;
+    suppressDragClick = false;
+    if (e.button !== 0 || dragOutBusy || hasOpenModals()) return;
     const t = activeTab();
     if (t.kind !== "archive" || !t.sessionId) return;
     const rowEl = (e.target as HTMLElement).closest<HTMLElement>(".file-row");
@@ -2800,27 +2802,31 @@ function wireEvents(): void {
       sessionId: t.sessionId,
       archiveLabel: t.archiveInfo?.fileName || baseName(t.archivePath || "压缩包"),
       password: t.password || null,
-      encrypted: !!t.archiveInfo?.encrypted,
-      triggered: false,
+      encrypted: !!t.archiveInfo?.encrypted && summarizeSelection(t.entries, new Set(entryPaths)).encrypted,
     };
   });
   window.addEventListener("mousemove", (e) => {
     const pd = pendingArchiveDrag;
-    if (!pd || pd.triggered) return;
-    if ((e.buttons & 1) === 0) {
+    if (!pd) return;
+    if ((e.buttons & 1) === 0 || activeTab().sessionId !== pd.sessionId || hasOpenModals()) {
       pendingArchiveDrag = null;
       return;
     }
     if (Math.hypot(e.clientX - pd.startX, e.clientY - pd.startY) < 6) return;
-    pd.triggered = true;
-    suppressClickUntil = Date.now() + 600;
-    const copy = { ...pd };
+    suppressDragClick = true;
     pendingArchiveDrag = null;
-    void runArchiveDragOut(copy.entryPaths, copy.sessionId, copy.password, copy.archiveLabel, copy.encrypted);
+    void runArchiveDragOut(pd.entryPaths, pd.sessionId, pd.password, pd.archiveLabel, pd.encrypted);
   });
   window.addEventListener("mouseup", () => {
     pendingArchiveDrag = null;
   });
+  window.addEventListener("blur", () => {
+    pendingArchiveDrag = null;
+    el("drop-overlay").classList.add("hidden");
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") pendingArchiveDrag = null;
+  }, true);
 
   // Home view delegation
   el("home-view").addEventListener("click", (e) => {
@@ -3033,40 +3039,7 @@ async function quickDefaultOpenWith(): Promise<void> {
 // ---------------- Drag & Drop and Tauri Events ----------------
 
 function setupTauriEvents(): void {
-  listen<TaskProgress>("task-progress", (event) => {
-    const p = event.payload;
-    const existing = state.taskUi.get(p.taskId);
-    if (existing) {
-      existing.last = p;
-      if (p.done && !existing.hideTimer) {
-        const delay = p.success || p.message === "操作已取消" ? 8000 : 15000;
-        existing.hideTimer = window.setTimeout(() => {
-          existing.dismissed = true;
-          renderTaskCards();
-        }, delay);
-      }
-    } else {
-      state.taskUi.set(p.taskId, {
-        id: p.taskId,
-        title: p.phase === "extract" ? (p.taskId.startsWith("drag-out") ? "拖出解压任务" : "解压任务") : p.phase === "compress" ? "压缩任务" : "完整性测试",
-        phase: p.phase,
-        last: p,
-        startedAt: Date.now(),
-        dismissed: false,
-      });
-      if (p.done) {
-        const id = p.taskId;
-        window.setTimeout(() => {
-          const st = state.taskUi.get(id);
-          if (st) {
-            st.dismissed = true;
-            renderTaskCards();
-          }
-        }, 3500);
-      }
-    }
-    renderTaskCards();
-  });
+  listen<TaskProgress>("task-progress", (event) => tasks.progress(event.payload));
 
   listen("pending-actions-changed", () => {
     void drainPendingActions(isOffscreenMode);
@@ -3075,6 +3048,10 @@ function setupTauriEvents(): void {
   // File drag-drop
   getCurrentWebview()
     .onDragDropEvent((ev) => {
+      if (dragOutBusy) {
+        el("drop-overlay").classList.add("hidden");
+        return;
+      }
       const t = ev.payload;
       if (t.type === "enter") {
         el("drop-overlay").classList.remove("hidden");
@@ -3094,6 +3071,8 @@ function handleDroppedPaths(paths: string[]): void {
   // Ignore our own temporary drag-staging files (e.g. dropped back onto Pakpak)
   paths = paths.filter((p) => !/[\\/]pakpakdrag[\\/]/i.test(p));
   if (paths.length === 0 || isOffscreenMode) return;
+  if (addDroppedSources(paths)) return;
+  if (hasOpenModals()) return;
   // Archives (or single file) -> open; non-archives -> prefill compress dialog
   const nonArchives = paths.filter((p) => !isArchiveExtName(baseName(p)));
   if (nonArchives.length === 0) {
@@ -3102,12 +3081,8 @@ function handleDroppedPaths(paths: string[]): void {
         await openArchiveFlow(paths[i], { forceNewTab: true });
       }
     })();
-  } else if (paths.length === 1 && nonArchives.length === 1) {
-    // Single dropped non-archive item: if user is in archive, suggest compress; else open compress dialog prefilled
-    void openCompressDialogFlow(paths);
   } else {
-    // Mix or multiple: prefill compress dialog with all dropped sources
-    void openCompressDialogFlow(paths);
+    void openCompressDialogFlow(paths, parentLocalPath(paths[0]) || undefined);
   }
 }
 
@@ -3121,11 +3096,10 @@ interface PendingArchiveDrag {
   archiveLabel: string;
   password: string | null;
   encrypted: boolean;
-  triggered: boolean;
 }
 
 let pendingArchiveDrag: PendingArchiveDrag | null = null;
-let suppressClickUntil = 0;
+let suppressDragClick = false;
 let dragOutBusy = false;
 
 function getDragBadge(): HTMLDivElement {
@@ -3164,21 +3138,40 @@ async function runArchiveDragOut(
     return;
   }
   dragOutBusy = true;
+  const taskId = genTaskId("drag-out");
+  const tab = state.tabs.find((t) => t.kind === "archive" && t.sessionId === sessionId);
   try {
-    let pwd = initialPwd;
+    const pending = tab?.pendingDragPassword;
+    const pwd = initialPwd || (encrypted && pending?.sessionId === sessionId ? pending.value : null);
     if (encrypted && !pwd) {
-      const entered = await askPassword(archiveLabel, "压缩包已加密，请输入密码后再拖出文件");
+      // Completing the modal releases the mouse. Wait for a fresh gesture
+      // instead of starting DoDragDrop with the left button already up.
+      const entered = await askPassword(archiveLabel, "请输入密码，确认后请重新拖动所选文件");
       if (!entered) return;
-      pwd = entered;
+      if (tab?.sessionId === sessionId) {
+        tab.pendingDragPassword = { sessionId, value: entered };
+        toast("请重新拖动所选文件", "info");
+      }
+      return;
     }
+    tasks.start(taskId, `拖出 ${archiveLabel}`, "extract");
     const res = await api.startArchiveDragOut({
       sessionId,
       selectedPaths: entryPaths,
       password: pwd,
-      taskId: genTaskId("drag-out"),
+      taskId,
     });
-
-    if (isOffscreenMode && res.startsWith("OffscreenStaged:")) {
+    const outcome = dragOutcome(res, isOffscreenMode);
+    if (outcome === "cancel") {
+      tasks.dismiss(taskId);
+      return;
+    }
+    if (tab?.sessionId === sessionId && encrypted && pwd) {
+      tab.password = pwd;
+      tab.pendingDragPassword = undefined;
+    }
+    tasks.finish(taskId, true, isOffscreenMode ? "离屏拖出暂存完成" : "已放到目标位置");
+    if (outcome === "staged") {
       const stagingDir = res.slice("OffscreenStaged:".length);
       document.body.dataset.dragStagingDir = stagingDir;
       showDragBadge(`拖出就绪（离屏验证）：后台解压完成并已提交暂存`, true);
@@ -3187,12 +3180,17 @@ async function runArchiveDragOut(
         if (b) b.classList.add("hidden");
       }, 8000);
     }
-    // Normal mode: real extraction progress card (bottom-right) and bottom status bar progress bar
-    // update live via task-progress events; cancel button cancels both worker and pending drop.
   } catch (e) {
+    if (tab?.sessionId === sessionId && needsPassword(errCode(e), encrypted)) {
+      tab.password = "";
+      tab.pendingDragPassword = undefined;
+    }
     hideDragBadge();
-    toast("拖出失败：" + errMessage(e), "error");
+    failTask(taskId, e);
+    if (errCode(e) === "CANCELLED") toast("拖出已取消", "info");
+    else toast("拖出失败：" + errMessage(e), "error");
   } finally {
+    el("drop-overlay").classList.add("hidden");
     dragOutBusy = false;
   }
 }
@@ -3241,7 +3239,7 @@ function archiveStemName(fileName: string): string {
   return idx > 0 ? fileName.slice(0, idx) : fileName;
 }
 
-function schedulePendingActions(items: PendingAction[], offEnabled: boolean): void {
+function schedulePendingActions(items: PendingAction[]): void {
   if (items.length === 0) return;
   for (const it of items) {
     if (!pendingActionBuf.some((x) => x.action === it.action && x.path.toLowerCase() === it.path.toLowerCase())) {
@@ -3253,27 +3251,30 @@ function schedulePendingActions(items: PendingAction[], offEnabled: boolean): vo
     pendingActionTimer = null;
   }
   // Explorer launches one process per selected item for static verbs; coalesce into one batch.
-  const delay = offEnabled ? 60 : 450;
   pendingActionTimer = window.setTimeout(() => {
     pendingActionTimer = null;
     const batch = pendingActionBuf;
     pendingActionBuf = [];
     pendingActionChain = pendingActionChain
-      .then(() => runPendingActions(batch, offEnabled))
+      .then(() => runPendingActions(batch))
       .catch((e) => toast("执行右键菜单操作失败：" + errMessage(e), "error"));
-  }, delay);
+  }, 450);
 }
 
 async function drainPendingActions(offEnabled: boolean): Promise<void> {
   try {
     const items = await api.getPendingActions();
-    if (items.length) schedulePendingActions(items, offEnabled);
+    if (!items.length) return;
+    // The offscreen instance has no single-instance forwarding. Load the
+    // archive before selecting the requested view or simulating a drag.
+    if (offEnabled) await runPendingActions(items);
+    else schedulePendingActions(items);
   } catch {
     // Ignore in non-Tauri preview
   }
 }
 
-async function runPendingActions(batch: PendingAction[], offEnabled: boolean): Promise<void> {
+async function runPendingActions(batch: PendingAction[]): Promise<void> {
   const openPaths = uniquePathsCi(batch.filter((b) => b.action === "open").map((b) => b.path));
   for (let i = 0; i < openPaths.length; i++) {
     const reuseHome = i === 0 && activeTab().kind === "home";
@@ -3313,25 +3314,9 @@ async function runPendingActions(batch: PendingAction[], offEnabled: boolean): P
 }
 
 async function runContextMenuExtract(archivePath: string, mode: "extract-here" | "extract-to"): Promise<void> {
-  let view: ArchiveSessionView | null = null;
-  let pwd: string | null = null;
-  try {
-    view = await api.openArchive(archivePath, null);
-  } catch (e) {
-    if (errCode(e) === "PASSWORD_REQUIRED") {
-      pwd = await askPassword(baseName(archivePath), "压缩包已加密，请输入解压密码");
-      if (!pwd) return;
-      try {
-        view = await api.openArchive(archivePath, pwd);
-      } catch (e2) {
-        toast(errMessage(e2), "error");
-        return;
-      }
-    } else {
-      toast(`${baseName(archivePath)}：${errMessage(e)}`, "error");
-      return;
-    }
-  }
+  const opened = await openQuickExtraction(archivePath);
+  if (!opened) return;
+  const { view, pwd } = opened;
   const parent = parentLocalPath(archivePath) || archivePath;
   const destDir =
     mode === "extract-to"
@@ -3417,24 +3402,20 @@ async function initApp(): Promise<void> {
     } else if (offView === "progress-demo") {
       window.setTimeout(() => {
         const id = "offscreen-progress-extract";
-        registerTaskUi(id, "大型项目资料.7z", "extract");
-        const t = state.taskUi.get(id);
-        if (t) {
-          t.last = {
-            taskId: id,
-            phase: "extract",
-            percent: 46.5,
-            processed: 48 * 1024 * 1024,
-            total: 104 * 1024 * 1024,
-            speedBps: 24 * 1024 * 1024,
-            currentFile: "资料/项目文档/2026年度报告.pdf",
-            done: false,
-            success: false,
-            message: "",
-            outputPath: "",
-          };
-        }
-        renderTaskCards();
+        tasks.start(id, "大型项目资料.7z", "extract");
+        tasks.progress({
+          taskId: id,
+          phase: "extract",
+          percent: 46.5,
+          processed: 48 * 1024 * 1024,
+          total: 104 * 1024 * 1024,
+          speedBps: 24 * 1024 * 1024,
+          currentFile: "资料/项目文档/2026年度报告.pdf",
+          done: false,
+          success: false,
+          message: "",
+          outputPath: "",
+        });
       }, 500);
     } else if (offView === "compress-dropdown") {
       void openCompressDialogFlow([]);

@@ -95,14 +95,14 @@ where
         }
 
         let (filesize, namesize, mtime, mode, hdr_pad, data_align) = if magic == "070707" {
-            read_exact_or_eof(&mut reader, &mut hdr[6..76])?;
+            reader.read_exact(&mut hdr[6..76])?;
             let mode = oct_field(&hdr[18..24])?;
             let mtime = oct_field(&hdr[48..59])?;
             let namesize = oct_field(&hdr[59..65])?;
             let filesize = oct_field(&hdr[65..76])?;
             (filesize, namesize, mtime, mode, 0u64, false)
         } else {
-            read_exact_or_eof(&mut reader, &mut hdr[6..110])?;
+            reader.read_exact(&mut hdr[6..110])?;
             let mode = hex_field(&hdr[14..22])?;
             let mtime = hex_field(&hdr[46..54])?;
             let filesize = hex_field(&hdr[54..62])?;
@@ -190,6 +190,9 @@ impl<W: Write> CpioWriter<W> {
         let mut nb = clean.as_bytes().to_vec();
         nb.push(0);
         let namesize = nb.len();
+        if size > u32::MAX as u64 || mtime > u32::MAX as i64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "文件大小或时间超出 CPIO newc 格式范围"));
+        }
         let hdr_str = format!(
             "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
             self.ino,
@@ -210,18 +213,7 @@ impl<W: Write> CpioWriter<W> {
             self.out.write_all(&[0u8; 4][..pad1 as usize])?;
         }
         if let Some(r) = reader {
-            let mut copied = 0u64;
-            let mut limited = r.take(size);
-            copied += io::copy(&mut limited, &mut self.out)?;
-            if copied < size {
-                let zeros = vec![0u8; (size - copied).min(1024 * 1024) as usize];
-                let mut rem = size - copied;
-                while rem > 0 {
-                    let c = rem.min(zeros.len() as u64) as usize;
-                    self.out.write_all(&zeros[..c])?;
-                    rem -= c as u64;
-                }
-            }
+            crate::util::copy_source(r, &mut self.out, size)?;
         }
         let pad2 = (4 - (size % 4)) % 4;
         if pad2 > 0 {

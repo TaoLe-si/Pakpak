@@ -179,50 +179,57 @@ pub fn ensure_parent_dirs(p: &Path) -> io::Result<()> {
 pub fn create_staging_file(target: &Path) -> io::Result<(File, PathBuf)> {
     ensure_parent_dirs(target)?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let fname = target
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "out".into());
-    for attempt in 0..1000u32 {
-        let candidate = parent.join(format!(".pakpak-{fname}.{attempt}.part"));
-        let ep = extended_path(&candidate);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&ep)
-        {
-            Ok(f) => return Ok((f, ep)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "无法创建临时解压文件",
-    ))
+    // Keep the temporary name short even for a 255-character destination.
+    tempfile::Builder::new().prefix(".pakpak-").suffix(".part")
+        .tempfile_in(extended_path(parent))?.keep().map_err(|e| e.error)
 }
 
-pub fn finalize_staging(tmp_path: &Path, target: &Path) -> io::Result<()> {
-    ensure_parent_dirs(target)?;
-    let ep = extended_path(target);
-    if ep.exists() {
-        let meta = fs::symlink_metadata(&ep)?;
-        if meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("目标是已存在的文件夹: {}", target.display()),
-            ));
-        }
-        fs::remove_file(&ep)?;
+/// A check followed by fs::rename would overwrite a newly arrived file on Windows.
+pub fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
+        let wide = |p: &Path| extended_path(p).as_os_str().encode_wide()
+            .chain(std::iter::once(0)).collect::<Vec<_>>();
+        let (source, dest) = (wide(from), wide(to));
+        // Both paths are NUL terminated and live for the duration of the call.
+        unsafe { MoveFileW(PCWSTR(source.as_ptr()), PCWSTR(dest.as_ptr())) }
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
     }
-    match fs::rename(tmp_path, &ep) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(tmp_path, &ep)?;
-            let _ = fs::remove_file(tmp_path);
-            Ok(())
-        }
+    #[cfg(not(windows))]
+    {
+        fs::hard_link(from, to)?;
+        let _ = fs::remove_file(from);
+        Ok(())
     }
+}
+
+pub fn finalize_staging(tmp: &Path, target: &Path, mode: &str) -> io::Result<Option<PathBuf>> {
+    let mut output = target.to_path_buf();
+    let result = loop {
+        let moved = if mode == "overwrite" {
+            fs::rename(extended_path(tmp), extended_path(&output))
+        } else {
+            move_no_replace(tmp, &output)
+        };
+        match moved {
+            Ok(()) => return Ok(Some(output)),
+            Err(e) if mode != "overwrite" && e.kind() == io::ErrorKind::AlreadyExists => {
+                if mode == "skip" {
+                    break Ok(None);
+                }
+                let next = unique_rename_target(target);
+                if next == output || next == target {
+                    break Err(e);
+                }
+                output = next;
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    cleanup_staging(tmp);
+    result
 }
 
 pub fn cleanup_staging(tmp_path: &Path) {
@@ -266,9 +273,10 @@ pub fn set_file_mtime(path: &Path, ts: i64) {
     if ts <= 0 {
         return;
     }
-    if fs::metadata(path).is_ok() {
-        let ft = filetime::FileTime::from_unix_time(ts, 0);
-        let _ = filetime::set_file_mtime(extended_path(path), ft);
+    if let Some(time) = UNIX_EPOCH.checked_add(Duration::from_secs(ts as u64)) {
+        if let Ok(file) = OpenOptions::new().write(true).open(extended_path(path)) {
+            let _ = file.set_modified(time);
+        }
     }
 }
 
@@ -494,6 +502,7 @@ pub struct ProgressReporter {
     total: AtomicU64,
     processed: AtomicU64,
     pub written_files: AtomicU64,
+    pub written_bytes: AtomicU64,
     pub skipped_files: AtomicU64,
     start: Instant,
     last_emit: Mutex<Instant>,
@@ -513,6 +522,7 @@ impl ProgressReporter {
             total: AtomicU64::new(total),
             processed: AtomicU64::new(0),
             written_files: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
             skipped_files: AtomicU64::new(0),
             start: Instant::now(),
             last_emit: Mutex::new(Instant::now() - Duration::from_millis(500)),
@@ -530,6 +540,7 @@ impl ProgressReporter {
             total: AtomicU64::new(total),
             processed: AtomicU64::new(0),
             written_files: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
             skipped_files: AtomicU64::new(0),
             start: Instant::now(),
             last_emit: Mutex::new(Instant::now() - Duration::from_millis(500)),
@@ -618,7 +629,7 @@ impl ProgressReporter {
     }
 
     pub fn finish(&self, success: bool, message: impl Into<String>, output_path: impl Into<String>) {
-        if !self.auto_finish.load(Ordering::Relaxed) {
+        if !self.auto_finish.swap(false, Ordering::Relaxed) {
             return;
         }
         let processed = self.processed.load(Ordering::Relaxed);
@@ -650,6 +661,18 @@ impl ProgressReporter {
     }
 }
 
+/// TAR and CPIO headers already contain the file size. A changed source must
+/// abort the staged archive instead of adding zeroes or truncating the input.
+pub fn copy_source<R: Read, W: Write>(reader: &mut R, writer: &mut W, size: u64) -> io::Result<u64> {
+    let copied = io::copy(&mut reader.take(size.saturating_add(1)), writer)?;
+    if copied != size {
+        return Err(io::Error::other(ApiError::new(
+            "SIZE_MISMATCH", "源文件大小在压缩过程中发生变化，请重试",
+        )));
+    }
+    Ok(copied)
+}
+
 pub fn copy_with_progress<R: Read + ?Sized, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
@@ -659,7 +682,7 @@ pub fn copy_with_progress<R: Read + ?Sized, W: Write + ?Sized>(
     let mut buf = vec![0u8; 128 * 1024];
     let mut total = 0u64;
     loop {
-        reporter.check_cancel().map_err(|e| io::Error::other(e.message))?;
+        reporter.check_cancel().map_err(io::Error::other)?;
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
@@ -667,8 +690,19 @@ pub fn copy_with_progress<R: Read + ?Sized, W: Write + ?Sized>(
         writer.write_all(&buf[..n])?;
         total += n as u64;
         reporter.add_processed(n as u64);
+        if expected.is_some_and(|size| total > size) {
+            return Err(io::Error::other(ApiError::new("SIZE_MISMATCH", "实际数据超过声明长度，文件可能已改变或损坏")));
+        }
         if expected.map_or(true, |e| total < e) {
             reporter.emit(false);
+        }
+    }
+    reporter.check_cancel().map_err(io::Error::other)?;
+    if let Some(size) = expected {
+        if total != size {
+            return Err(io::Error::other(ApiError::new(
+                "SIZE_MISMATCH", format!("文件数据不完整，预期 {size} 字节，实际读取 {total} 字节"),
+            )));
         }
     }
     Ok(total)
@@ -735,9 +769,8 @@ pub struct ProgressReader<'a, R: Read> {
 
 impl<'a, R: Read> Read for ProgressReader<'a, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.reporter.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "操作已取消"));
-        }
+        // read_exact / io::copy retry Interrupted indefinitely.
+        self.reporter.check_cancel().map_err(io::Error::other)?;
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.reporter.add_processed(n as u64);
@@ -756,6 +789,10 @@ pub struct SourceBundle {
 
 /// Recursively expands user-selected source paths into archive-relative entries.
 pub fn collect_sources(sources: &[String]) -> AppResult<SourceBundle> {
+    collect_sources_cancellable(sources, None)
+}
+
+pub fn collect_sources_cancellable(sources: &[String], reporter: Option<&ProgressReporter>) -> AppResult<SourceBundle> {
     let mut bundle = SourceBundle {
         files: Vec::new(),
         dirs: Vec::new(),
@@ -763,6 +800,7 @@ pub fn collect_sources(sources: &[String]) -> AppResult<SourceBundle> {
     };
     let mut used_roots: HashSet<String> = HashSet::new();
     for src in sources {
+        if let Some(rep) = reporter { rep.check_cancel()?; }
         let p = PathBuf::from(src);
         if !p.exists() {
             return Err(ApiError::new("FILE_NOT_FOUND", format!("源路径不存在: {}", p.display())));
@@ -781,22 +819,25 @@ pub fn collect_sources(sources: &[String]) -> AppResult<SourceBundle> {
 
         let meta = fs::symlink_metadata(&p)?;
         if meta.is_dir() {
-            walk_source_dir(&p, &root_name, &mut bundle)?;
+            walk_source_dir(&p, &root_name, &mut bundle, reporter)?;
         } else if meta.is_file() {
             let mtime = meta.modified().map(system_time_to_ts).unwrap_or(0);
             bundle.files.push((p.clone(), root_name, meta.len(), mtime));
             bundle.total_bytes += meta.len();
+        } else {
+            return Err(ApiError::new("INVALID_REQUEST", format!("无法压缩此来源：{}", p.display())));
         }
     }
     Ok(bundle)
 }
 
-fn walk_source_dir(dir: &Path, arc_prefix: &str, bundle: &mut SourceBundle) -> AppResult<()> {
+fn walk_source_dir(dir: &Path, arc_prefix: &str, bundle: &mut SourceBundle, reporter: Option<&ProgressReporter>) -> AppResult<()> {
     bundle.dirs.push((arc_prefix.to_string(), 0));
     let entries = fs::read_dir(dir).map_err(|e| {
         ApiError::new("IO_ERROR", format!("无法读取目录 {}: {e}", dir.display()))
     })?;
     for entry in entries {
+        if let Some(rep) = reporter { rep.check_cancel()?; }
         let entry = entry?;
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
@@ -807,7 +848,7 @@ fn walk_source_dir(dir: &Path, arc_prefix: &str, bundle: &mut SourceBundle) -> A
             continue;
         }
         if ft.is_dir() {
-            walk_source_dir(&p, &arc, bundle)?;
+            walk_source_dir(&p, &arc, bundle, reporter)?;
         } else if ft.is_file() {
             let meta = entry.metadata()?;
             let mtime = meta.modified().map(system_time_to_ts).unwrap_or(0);

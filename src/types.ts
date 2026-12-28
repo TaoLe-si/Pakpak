@@ -138,8 +138,15 @@ export interface ExtractResult {
   skippedFiles: number;
 }
 
+export interface ExistingOutput {
+  path: string;
+  size: string;
+  modified: string | null;
+}
+
 export interface CompressRequest {
   sources: string[];
+  confirmedOutputs: ExistingOutput[];
   destPath: string;
   format: string;
   password: string;

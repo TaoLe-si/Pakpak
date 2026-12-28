@@ -155,9 +155,18 @@ pub struct ExtractResult {
     pub skipped_files: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExistingOutput {
+    pub path: String,
+    pub size: String,
+    pub modified: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompressRequest {
+    #[serde(default)]
+    pub confirmed_outputs: Vec<ExistingOutput>,
     pub sources: Vec<String>,
     pub dest_path: String,
     pub format: String,

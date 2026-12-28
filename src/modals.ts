@@ -1,7 +1,7 @@
 import { api, errMessage, pickLocalFiles, pickLocalFolder, saveArchivePath } from "./api";
 import { closeOpenFluentSelect, enhanceSelectsIn } from "./select";
 import { appLogo, icon } from "./icons";
-import { escapeHtml, formatBytes } from "./format";
+import { escapeHtml } from "./format";
 import type {
   AppSettings,
   AssociationStatus,
@@ -17,12 +17,20 @@ interface ModalEntry {
   backdrop: HTMLDivElement;
   close: (val?: unknown) => void;
   busy: boolean;
+  addSources?: (paths: string[]) => void;
 }
 
 const modalStack: ModalEntry[] = [];
 
 export function hasOpenModals(): boolean {
   return modalStack.length > 0;
+}
+
+export function addDroppedSources(paths: string[]): boolean {
+  const top = modalStack.at(-1);
+  if (!top?.addSources || top.busy) return false;
+  top.addSources(paths);
+  return true;
 }
 
 document.addEventListener("keydown", (e) => {
@@ -326,8 +334,7 @@ export function showSettingsModal(ctx: {
     modalClass: "settings-modal",
     okText: "保存",
     cancelText: "关闭",
-    onMount(root, close) {
-      // Hide default footer "保存" interference on file association tab? Keep 保存 available for all tabs.
+    onMount(root) {
       const body = root.querySelector("#settings-tab-body") as HTMLDivElement;
       const navBtns = root.querySelectorAll<HTMLButtonElement>(".settings-nav-btn");
 
@@ -498,7 +505,8 @@ export function showSettingsModal(ctx: {
           bindSwitch(body, "sw-hdr", draft.encryptHeaders, (v) => (draft.encryptHeaders = v));
           const vs = body.querySelector("#set-vol-size") as HTMLInputElement;
           vs.addEventListener("change", () => {
-            draft.volumeSizeMb = Math.max(0, Number(vs.value) || 0);
+            draft.volumeSizeMb = Math.trunc(Math.min(1048576, Math.max(0, Number(vs.value) || 0)));
+            vs.value = String(draft.volumeSizeMb);
           });
         } else if (activeTab === "assoc") {
           renderAssocTab(body);
@@ -1331,7 +1339,17 @@ export function defaultCompressOutputPath(defaultDir: string, sources: string[],
   }
   const sep = defaultDir.includes("/") ? "/" : "\\";
   const cleanDir = defaultDir.replace(/[\\/]+$/, "");
-  return `${cleanDir}${sep}${base}.${fmtSpec.ext}`;
+  let output = `${cleanDir}${sep}${base}.${fmtSpec.ext}`;
+  for (let i = 1; isSourcePath(output, sources); i++) {
+    output = `${cleanDir}${sep}${base} (${i}).${fmtSpec.ext}`;
+  }
+  return output;
+}
+
+function isSourcePath(dest: string, sources: string[]): boolean {
+  const key = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const target = key(dest);
+  return sources.some((path) => key(path) === target);
 }
 
 export function showCompressModal(opts: {
@@ -1406,12 +1424,14 @@ export function showCompressModal(opts: {
         <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;margin-top:4px;font-size:12px">
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer" id="lbl-cmp-hdr"><input type="checkbox" id="cmp-hdr" ${opts.settings.encryptHeaders ? "checked" : ""} style="accent-color:#b55d44" /> 加密文件头</label>
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer" id="lbl-cmp-solid"><input type="checkbox" id="cmp-solid" ${opts.settings.solidArchive ? "checked" : ""} style="accent-color:#b55d44" /> 固实压缩</label>
-          <label style="display:flex;align-items:center;gap:6px" id="lbl-cmp-vol">分卷 MB <input class="input" id="cmp-vol" type="number" min="0" value="${opts.settings.volumeSizeMb}" style="width:86px;height:26px;display:inline-block" /></label>
+          <label style="display:flex;align-items:center;gap:6px" id="lbl-cmp-vol">分卷 MB <input class="input" id="cmp-vol" type="number" min="0" max="1048576" step="1" value="${opts.settings.volumeSizeMb}" style="width:86px;height:26px;display:inline-block" /></label>
         </div>
+        <div id="cmp-path-err" class="field-hint hidden" style="color:#c42b1c">输出文件也是压缩来源，请更换保存路径。</div>
+        <div id="cmp-vol-err" class="field-hint hidden" style="color:#c42b1c">分卷大小应为 0 至 1048576 的整数，0 表示不分卷。</div>
         <div id="cmp-single-hint" class="field-hint hidden" style="color:#b55d44">单文件压缩格式一次只能压缩一个普通文件（请保留 1 个文件来源）。</div>
       </div>
     `,
-    onMount(root) {
+    onMount(root, _close, entry) {
       const listEl = root.querySelector("#cmp-sources-list") as HTMLDivElement;
       const fmtSel = root.querySelector("#cmp-format") as HTMLSelectElement;
       const destInp = root.querySelector("#cmp-dest") as HTMLInputElement;
@@ -1436,8 +1456,8 @@ export function showCompressModal(opts: {
         pwd2Inp.disabled = !pwdSupported;
         (root.querySelector("#cmp-pwd-field") as HTMLElement).style.opacity = pwdSupported ? "1" : "0.45";
         (root.querySelector("#cmp-pwd2-field") as HTMLElement).style.opacity = pwdSupported ? "1" : "0.45";
-        hdrCb.disabled = !s.hdr;
-        (root.querySelector("#lbl-cmp-hdr") as HTMLElement).style.opacity = s.hdr ? "1" : "0.4";
+        hdrCb.disabled = !s.hdr || !pwdInp.value;
+        (root.querySelector("#lbl-cmp-hdr") as HTMLElement).style.opacity = hdrCb.disabled ? "0.4" : "1";
         solidCb.disabled = !s.solid;
         (root.querySelector("#lbl-cmp-solid") as HTMLElement).style.opacity = s.solid ? "1" : "0.4";
         volInp.disabled = !s.vol;
@@ -1469,9 +1489,16 @@ export function showCompressModal(opts: {
         root.querySelector("#cmp-pwd-err")!.classList.toggle("hidden", !mismatch);
         const singleBad = !!s.singleStream && (sources.length !== 1 || sources[0]?.endsWith("\\"));
         root.querySelector("#cmp-single-hint")!.classList.toggle("hidden", !singleBad);
-        okBtn.disabled = sources.length === 0 || mismatch || singleBad || !destInp.value.trim();
+        const dest = destInp.value.trim();
+        const pathBad = isSourcePath(dest.toLowerCase().endsWith("." + s.ext.toLowerCase())
+          ? dest : replaceArchiveExtension(dest, s.ext), sources);
+        const volBad = !volInp.validity.valid;
+        root.querySelector("#cmp-path-err")!.classList.toggle("hidden", !pathBad);
+        root.querySelector("#cmp-vol-err")!.classList.toggle("hidden", !volBad);
+        okBtn.disabled = entry.busy || sources.length === 0 || mismatch || singleBad || !dest || pathBad || volBad;
       };
 
+      volInp.addEventListener("input", refreshUi);
       lvlInp.addEventListener("input", refreshUi);
       pwdInp.addEventListener("input", refreshUi);
       pwd2Inp.addEventListener("input", refreshUi);
@@ -1480,8 +1507,9 @@ export function showCompressModal(opts: {
       fmtSel.addEventListener("change", () => {
         fmtSel.blur();
         const s = spec();
-        destInp.value = replaceArchiveExtension(destInp.value, s.ext);
-        destInp.dataset.userEdited = "0";
+        destInp.value = destInp.dataset.userEdited === "1"
+          ? replaceArchiveExtension(destInp.value, s.ext)
+          : defaultCompressOutputPath(opts.defaultDir, sources, s);
         if (!s.pwd) {
           pwdInp.value = "";
           pwd2Inp.value = "";
@@ -1489,15 +1517,19 @@ export function showCompressModal(opts: {
         refreshUi();
       });
 
-      root.querySelector("#cmp-add-files")?.addEventListener("click", async () => {
-        const files = await pickLocalFiles();
-        for (const f of files) if (!sources.includes(f)) sources.push(f);
+      entry.addSources = (paths) => {
+        for (const path of paths) if (!isSourcePath(path, sources)) sources.push(path);
+        if (destInp.dataset.userEdited !== "1") {
+          destInp.value = defaultCompressOutputPath(opts.defaultDir, sources, spec());
+        }
         refreshUi();
+      };
+      root.querySelector("#cmp-add-files")?.addEventListener("click", async () => {
+        entry.addSources?.(await pickLocalFiles());
       });
       root.querySelector("#cmp-add-folder")?.addEventListener("click", async () => {
         const d = await pickLocalFolder("选择要加入压缩包的文件夹");
-        if (d && !sources.includes(d)) sources.push(d);
-        refreshUi();
+        if (d) entry.addSources?.([d]);
       });
       root.querySelector("#cmp-clear-sources")?.addEventListener("click", () => {
         sources = [];
@@ -1507,6 +1539,7 @@ export function showCompressModal(opts: {
         const saved = await saveArchivePath(destInp.value);
         if (saved) {
           destInp.value = saved;
+          destInp.dataset.userEdited = "1";
           refreshUi();
         }
       });
@@ -1514,7 +1547,7 @@ export function showCompressModal(opts: {
       refreshUi();
       destInp.addEventListener("change", refreshUi);
     },
-    onOk(root) {
+    async onOk(root) {
       const fmtSel = root.querySelector("#cmp-format") as HTMLSelectElement;
       const spec = CREATE_FMTS.find((f) => f.id === fmtSel.value)!;
       let dest = (root.querySelector("#cmp-dest") as HTMLInputElement).value.trim();
@@ -1524,12 +1557,13 @@ export function showCompressModal(opts: {
       }
       const pwd = spec.pwd ? (root.querySelector("#cmp-pwd") as HTMLInputElement).value : "";
       const lvl = Number((root.querySelector("#cmp-level") as HTMLInputElement).value);
-      const hdr = spec.hdr ? (root.querySelector("#cmp-hdr") as HTMLInputElement).checked : false;
+      const hdr = !!pwd && !!spec.hdr && (root.querySelector("#cmp-hdr") as HTMLInputElement).checked;
       const solid = spec.solid ? (root.querySelector("#cmp-solid") as HTMLInputElement).checked : true;
       const vol = spec.vol ? Math.max(0, Number((root.querySelector("#cmp-vol") as HTMLInputElement).value) || 0) : 0;
 
       const req: CompressRequest = {
         sources: [...sources],
+        confirmedOutputs: [],
         destPath: dest,
         format: spec.id,
         password: pwd,
@@ -1539,6 +1573,19 @@ export function showCompressModal(opts: {
         volumeSizeMb: vol,
         taskId: genTaskId("compress"),
       };
+      const existing = await api.compressionConflicts(req);
+      if (existing.length) {
+        const names = existing.slice(0, 4).map((file) => escapeHtml(file.path)).join("<br>");
+        const more = existing.length > 4 ? `<br>另有 ${existing.length - 4} 个分卷` : "";
+        const ok = await confirmAction(
+          "覆盖已有压缩包？",
+          `已有 ${existing.length} 个同名文件。确认覆盖后，原有内容将被替换。<div style="margin-top:8px;overflow-wrap:anywhere">${names}${more}</div>`,
+          "确认覆盖",
+          true,
+        );
+        if (!ok) return false;
+        req.confirmedOutputs = existing;
+      }
       return req;
     },
   }).then((v) => (v && typeof v === "object" && "destPath" in (v as object) ? (v as CompressRequest) : null));

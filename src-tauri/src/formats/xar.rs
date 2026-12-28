@@ -406,13 +406,15 @@ where
         .load(std::sync::atomic::Ordering::Relaxed);
     let base_processed = reporter.processed();
     for it in items {
-        if it.is_dir {
-            continue;
-        }
         if !want(&it.path) {
             continue;
         }
         reporter.check_cancel()?;
+        if it.is_dir {
+            write_stream_entry(&mut std::io::empty(), &it.path, true, Some(0), it.mtime,
+                dest_root, overwrite_mode, reporter)?;
+            continue;
+        }
         let f = File::open(path)?;
         let mut r = make_blob_reader(f, it.offset_in_heap, it.packed_size, &it.encoding)?;
         let _ = write_stream_entry(
@@ -485,22 +487,7 @@ mod tests {
         heap.extend_from_slice(b0);
         heap.extend_from_slice(&b1_gz);
 
-        let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<xar><toc>
-<file><name>dir&amp;sub</name><type>directory</type></file>
-</toc></xar>"#,
-        );
         // Real XAR nests child files inside parent <file> and omits unneeded close of self-closing <encoding>
-        let xml = r#"<?xml version="1.0"?><xar><toc>
-<file><name>docs</name><type>directory</type>
-  <file><name>a &amp; b.txt</name><type>file</type><data><size>11</size><length>11</length><offset>2</offset></data></file>
-  <file><name>g.txt</name><type>file</type><data><size>34</size><length>L1</length><offset>13</offset><encoding style="application/x-gzip"/></data></file>
-</file>
-</toc></xar>"#
-            .replace("L1", &b1_gz.len().to_string())
-            .replace("34", &b1_raw.len().to_string());
-        let _ = xml;
         let xml = r#"<?xml version="1.0"?><xar><toc>
 <file><name>docs</name><type>directory</type>
   <file><name>a &amp; b.txt</name><type>file</type><data><size>11</size><length>11</length><offset>2</offset></data></file>
@@ -531,6 +518,8 @@ mod tests {
         assert_eq!(items.len(), 3);
         let outdir = dir.path().join("out");
         let rep = ProgressReporter::for_test("x", "extract", 45, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        extract_xar_matching(&p, &items, |path| path == "docs", &outdir, "overwrite", &rep).unwrap();
+        assert_eq!(std::fs::read_dir(outdir.join("docs")).unwrap().count(), 0);
         extract_xar_matching(&p, &items, |_| true, &outdir, "overwrite", &rep).unwrap();
         assert_eq!(std::fs::read(outdir.join("docs/a & b.txt")).unwrap(), b0);
         assert_eq!(std::fs::read(outdir.join("docs/g.txt")).unwrap(), b1_raw);

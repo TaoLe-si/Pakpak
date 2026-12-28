@@ -200,7 +200,6 @@ pub fn write_cab_from_files(
         .build(file)
         .map_err(|e| ApiError::new("ENCODE_ERROR", format!("CAB 初始化失败: {e}")))?;
     let mut written = 0usize;
-    let mut total_bytes = 0u64;
     let file_total: u64 = items.iter().map(|(_, _, s)| *s).sum();
     if let Some(rep) = reporter {
         rep.set_total(file_total);
@@ -224,14 +223,12 @@ pub fn write_cab_from_files(
                 rep.emit(false);
             }
             let mut src = File::open(&disk)?;
-            let copied = io::copy(&mut src, &mut fw)
-                .map_err(|e| ApiError::new("ENCODE_ERROR", format!("CAB 压缩写入失败: {e}")))?;
-            total_bytes += copied;
-            written += 1;
             if let Some(rep) = reporter {
-                rep.add_processed(copied);
-                rep.emit(false);
+                crate::util::copy_with_progress(&mut src, &mut fw, None, rep)?;
+            } else {
+                io::copy(&mut src, &mut fw)?;
             }
+            written += 1;
         }
     }
     writer

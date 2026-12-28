@@ -39,11 +39,11 @@ pub fn drain_stream<R: Read + ?Sized>(
     while bytes > 0 {
         reporter
             .check_cancel()
-            .map_err(|e| io::Error::other(e.message))?;
+            .map_err(io::Error::other)?;
         let want = bytes.min(buf.len() as u64) as usize;
         let n = reader.read(&mut buf[..want])?;
         if n == 0 {
-            break;
+            return Err(io::Error::other(ApiError::new("SIZE_MISMATCH", "跳过条目时数据提前结束")));
         }
         bytes -= n as u64;
         drained += n as u64;
@@ -65,8 +65,9 @@ pub fn write_stream_entry<R: Read + ?Sized>(
     overwrite_mode: &str,
     reporter: &ProgressReporter,
 ) -> AppResult<EntryOutcome> {
+    reporter.check_cancel()?;
     let rel = sanitize_relative_path(entry_path);
-    let mut target = match rel {
+    let target = match rel {
         Some(r) => dest_root.join(r),
         None => {
             if let Some(sz) = expected_size {
@@ -85,17 +86,7 @@ pub fn write_stream_entry<R: Read + ?Sized>(
     }
 
     let final_target = match apply_overwrite_policy(&target, overwrite_mode) {
-        Some(t) => {
-            // If mode==overwrite and existing target is a symlink, replace link itself
-            if overwrite_mode == "overwrite" {
-                if let Ok(meta) = fs::symlink_metadata(&t) {
-                    if meta.file_type().is_symlink() {
-                        let _ = fs::remove_file(crate::util::extended_path(&t));
-                    }
-                }
-            }
-            t
-        }
+        Some(t) => t,
         None => {
             if let Some(sz) = expected_size {
                 let _ = drain_stream(reader, sz, reporter)?;
@@ -104,14 +95,14 @@ pub fn write_stream_entry<R: Read + ?Sized>(
             return Ok(EntryOutcome::Skipped);
         }
     };
-    target = final_target;
 
     reporter.set_current(entry_path);
     reporter.emit(false);
-    let (mut file, tmp_path) = create_staging_file(&target)?;
+    let (mut file, tmp_path) = create_staging_file(&final_target)?;
     let write_res = (|| -> AppResult<u64> {
         let written = copy_with_progress(reader, &mut file, expected_size, reporter)?;
         file.flush()?;
+        reporter.check_cancel()?;
         Ok(written)
     })();
 
@@ -128,7 +119,11 @@ pub fn write_stream_entry<R: Read + ?Sized>(
         }
     };
     drop(file);
-    finalize_staging(&tmp_path, &target)?;
+    let Some(target) = finalize_staging(&tmp_path, &target, overwrite_mode)? else {
+        reporter.skipped_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Ok(EntryOutcome::Skipped);
+    };
+    reporter.written_bytes.fetch_add(written, std::sync::atomic::Ordering::Relaxed);
     set_file_mtime(&target, modified_ts);
     reporter.written_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(EntryOutcome::Written(written))
@@ -139,7 +134,7 @@ pub fn write_stream_entry<R: Read + ?Sized>(
 pub fn normalize_entries_with_dirs(mut raw: Vec<EntryInfo>) -> Vec<EntryInfo> {
     use crate::util::{format_timestamp, is_hidden_name};
     let mut known_dirs: HashSet<String> = HashSet::new();
-    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut explicit_dirs: HashSet<String> = HashSet::new();
 
     // Deduplicate directory names & collect implied parents
     for e in &raw {
@@ -148,6 +143,7 @@ pub fn normalize_entries_with_dirs(mut raw: Vec<EntryInfo>) -> Vec<EntryInfo> {
         }
         if e.is_dir {
             known_dirs.insert(e.path.clone());
+            explicit_dirs.insert(e.path.clone());
         }
         let parts: Vec<&str> = e.path.split('/').collect();
         if parts.len() > 1 {
@@ -161,9 +157,6 @@ pub fn normalize_entries_with_dirs(mut raw: Vec<EntryInfo>) -> Vec<EntryInfo> {
                 }
                 known_dirs.insert(prefix.clone());
             }
-        }
-        if !e.is_dir {
-            seen_files.insert(e.path.clone());
         }
     }
 
@@ -180,10 +173,10 @@ pub fn normalize_entries_with_dirs(mut raw: Vec<EntryInfo>) -> Vec<EntryInfo> {
 
     let mut extras: Vec<EntryInfo> = Vec::new();
     for dir in &known_dirs {
-        if dir.is_empty() || seen_files.contains(dir) {
+        if dir.is_empty() {
             continue;
         }
-        if !raw.iter().any(|e| e.path == *dir && e.is_dir) {
+        if !explicit_dirs.contains(dir) {
             let name = dir.rsplit('/').next().unwrap_or(dir).to_string();
             let is_hidden = is_hidden_name(&name);
             extras.push(EntryInfo {

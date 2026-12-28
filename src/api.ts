@@ -5,6 +5,7 @@ import type {
   ArchiveSessionView,
   AssociationStatus,
   CompressRequest,
+  ExistingOutput,
   CompressResult,
   ContextMenuOptions,
   ContextMenuStatus,
@@ -28,13 +29,7 @@ export function errMessage(err: unknown): string {
   return String(err);
 }
 
-export function errCode(err: unknown): string {
-  if (err && typeof err === "object") {
-    const c = (err as Record<string, unknown>).code;
-    if (typeof c === "string") return c;
-  }
-  return "";
-}
+export { errCode } from "./archiveFlow";
 
 export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
@@ -61,6 +56,7 @@ export const api = {
   openArchive: (path: string, password?: string | null) =>
     invoke<ArchiveSessionView>("open_archive", { path, password: password || null }),
   extractArchive: (req: ExtractRequest) => invoke<ExtractResult>("extract_archive", { req }),
+  compressionConflicts: (req: CompressRequest) => invoke<ExistingOutput[]>("compression_conflicts", { req }),
   compressArchive: (req: CompressRequest) => invoke<CompressResult>("compress_archive", { req }),
   testArchive: (sessionId: string, password: string | null, taskId: string) =>
     invoke<number>("test_archive", { sessionId, password: password || null, taskId }),

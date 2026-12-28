@@ -1,6 +1,7 @@
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, thiserror::Error)]
+#[error("{message}")]
 pub struct ApiError {
     pub code: String,
     pub message: String,
@@ -35,6 +36,21 @@ impl ApiError {
     }
 
     pub fn io_err(e: std::io::Error) -> Self {
+        if let Some(err) = e.get_ref().and_then(|inner| inner.downcast_ref::<Self>()) {
+            return err.clone();
+        }
+        if e.raw_os_error().is_none() {
+            let message = e.to_string().to_ascii_lowercase();
+            if message.contains("invalid checksum") || message.contains("checksum mismatch") {
+                return Self::new("CHECKSUM_MISMATCH", "数据校验失败，压缩包可能已损坏");
+            }
+        }
+        #[cfg(windows)]
+        match e.raw_os_error() {
+            Some(32 | 33) => return Self::new("FILE_IN_USE", "文件正在被其他程序使用，请关闭占用它的程序后重试"),
+            Some(39 | 112) => return Self::new("DISK_SPACE", "磁盘空间不足，请清理空间或更换保存位置"),
+            _ => {}
+        }
         Self::new("IO_ERROR", e.to_string())
     }
 
@@ -49,7 +65,6 @@ impl ApiError {
             return Self::password_required();
         }
         if code == "BAD_PASSWORD"
-            || code == "CHECKSUM_MISMATCH"
             || lower.contains("wrong password")
             || lower.contains("bad password")
             || lower.contains("password mismatch")
@@ -112,9 +127,7 @@ impl From<sevenz_rust2::Error> for ApiError {
                     ApiError::new("BAD_PASSWORD_OR_CORRUPT", format!("密码错误或数据损坏: {s}"))
                 }
             }
-            E::ChecksumVerificationFailed => {
-                ApiError::new("BAD_PASSWORD_OR_CORRUPT", "CRC 校验失败（密码错误或压缩包损坏）")
-            }
+            E::ChecksumVerificationFailed => ApiError::new("CHECKSUM_MISMATCH", "CRC 校验失败，压缩包数据可能已损坏"),
             other => ApiError::from_message("ARCHIVE_ERROR", other.to_string()),
         }
     }

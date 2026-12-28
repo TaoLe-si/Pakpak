@@ -69,8 +69,6 @@ export function enhanceSelectsIn(root: ParentNode): void {
 
 function enhanceOne(sel: HTMLSelectElement): void {
   sel.dataset.fluentReady = "1";
-  const groups = collectGroups(sel);
-
   // Hide native select visually while keeping it in DOM for value state and events
   sel.classList.add("fluent-native-hidden");
   sel.setAttribute("aria-hidden", "true");

@@ -37,19 +37,19 @@ use crate::formats::zip_engine::{
     test_zip, write_zip_from_sources, RawZipMeta,
 };
 use crate::formats::{
-    compute_effective_dest, entry_selected, normalize_entries_with_dirs, write_stream_entry,
+    compute_effective_dest, normalize_entries_with_dirs, write_stream_entry,
 };
 use crate::types::{
     AppSettings, ArchiveInfo, ArchiveSessionView, CompressRequest, CompressResult, EntryInfo,
-    ExtractRequest, ExtractResult, PreviewResult,
+    ExistingOutput, ExtractRequest, ExtractResult, PreviewResult,
 };
 use crate::util::{
-    collect_sources, decode_with_encoding, extended_path, format_timestamp, normalize_archive_path,
+    collect_sources_cancellable, decode_with_encoding, extended_path, format_timestamp, normalize_archive_path,
     sanitize_relative_path, ProgressReporter, ProgressReader,
 };
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -86,6 +86,7 @@ pub enum SessionExtra {
 #[derive(Debug, Clone)]
 pub struct Session {
     pub id: String,
+    pub encoding: String,
     pub open_path: PathBuf,
     pub volumes: Vec<PathBuf>,
     pub base_offset: u64,
@@ -95,6 +96,67 @@ pub struct Session {
     pub info: ArchiveInfo,
     pub extra: SessionExtra,
     pub created_at: Instant,
+    sources: Vec<SourceStamp>,
+}
+
+#[derive(Debug, Clone)]
+struct SourceStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl SourceStamp {
+    fn read(path: &Path) -> AppResult<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self { path: path.to_owned(), len: meta.len(), modified: meta.modified().ok() })
+    }
+
+    fn verify(&self) -> AppResult<()> {
+        if let Ok(meta) = std::fs::metadata(&self.path) {
+            if meta.len() == self.len && meta.modified().ok() == self.modified {
+                return Ok(());
+            }
+        }
+        Err(ApiError::new("ARCHIVE_CHANGED", format!(
+            "压缩包或分卷已更改或无法访问，请重新打开：{}", self.path.display()
+        )))
+    }
+}
+
+impl Session {
+    pub(crate) fn validate_selection(&self, selected: &[String], prefix: &str) -> AppResult<()> {
+        let mut missing: std::collections::HashSet<_> = selected.iter().map(String::as_str).collect();
+        if missing.is_empty() && !prefix.is_empty() {
+            missing.insert(prefix);
+        }
+        if missing.is_empty() { return Ok(()); }
+        for entry in &self.entries {
+            missing.remove(entry.path.as_str());
+            if missing.is_empty() { return Ok(()); }
+        }
+        Err(ApiError::new("ENTRY_NOT_FOUND", format!(
+            "所选条目已不存在，请刷新后重试：{}", missing.iter().next().unwrap()
+        )))
+    }
+
+    fn check_extraction_targets(&self, dest: &Path, want: &dyn Fn(&str) -> bool,
+                                reporter: &ProgressReporter) -> AppResult<()> {
+        if !dest.is_dir() { return Ok(()); }
+        let inputs = self.sources.iter().map(|s| s.path.canonicalize())
+            .collect::<std::io::Result<std::collections::HashSet<_>>>()?;
+        for entry in self.entries.iter().filter(|e| !e.is_dir && want(&e.path)) {
+            reporter.check_cancel()?;
+            if let Some(rel) = sanitize_relative_path(&entry.path) {
+                let target = dest.join(rel);
+                if target.try_exists()? && inputs.contains(&target.canonicalize()?) {
+                    return Err(ApiError::new("OUTPUT_IS_SOURCE",
+                        "解压会覆盖当前压缩包或分卷，请更换目录或选择自动重命名"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct SessionStore {
@@ -133,15 +195,14 @@ impl SessionStore {
     }
 
     pub fn get(&self, id: &str) -> AppResult<Arc<Session>> {
-        if let Ok(m) = self.map.lock() {
-            if let Some(s) = m.get(id) {
-                return Ok(s.clone());
-            }
+        let session = self.map.lock().ok().and_then(|m| m.get(id).cloned()).ok_or_else(|| {
+            ApiError::new("SESSION_EXPIRED", "压缩包会话已过期，请重新打开该压缩包")
+        })?;
+        // Do filesystem I/O without holding the shared registry lock.
+        for stamp in &session.sources {
+            stamp.verify()?;
         }
-        Err(ApiError::new(
-            "SESSION_EXPIRED",
-            "压缩包会话已过期，请重新打开该压缩包",
-        ))
+        Ok(session)
     }
 
     pub fn replace_password(&self, id: &str, password: &str) {
@@ -322,6 +383,8 @@ pub fn open_archive_session(
 ) -> AppResult<ArchiveSessionView> {
     let path = PathBuf::from(path_str);
     let det = detect_archive(&path)?;
+    let inputs = if det.volumes.is_empty() { std::slice::from_ref(&det.open_path) } else { &det.volumes };
+    let sources = inputs.iter().map(|path| SourceStamp::read(path)).collect::<AppResult<Vec<_>>>()?;
     let pwd = password.unwrap_or("").to_string();
     let file_size = file_size_or_zero(&det.open_path);
 
@@ -695,6 +758,7 @@ pub fn open_archive_session(
     let id = session_id_for(&det.open_path);
     let session = Session {
         id: id.clone(),
+        encoding: encoding.to_owned(),
         open_path: det.open_path,
         volumes: det.volumes,
         base_offset: det.base_offset,
@@ -703,6 +767,7 @@ pub fn open_archive_session(
         entries: entries.clone(),
         info: info.clone(),
         extra,
+        sources,
         created_at: Instant::now(),
     };
     store.put(session);
@@ -717,6 +782,7 @@ fn selected_want_fn<'a>(
     selected: &'a [String],
     inner_prefix: &'a str,
 ) -> impl Fn(&str) -> bool + 'a {
+    let selected: std::collections::HashSet<_> = selected.iter().map(String::as_str).collect();
     move |p: &str| {
         if selected.is_empty() {
             if inner_prefix.is_empty() {
@@ -725,7 +791,7 @@ fn selected_want_fn<'a>(
                 p == inner_prefix || p.starts_with(&format!("{inner_prefix}/"))
             }
         } else {
-            entry_selected(p, selected)
+            selected.contains(p) || p.match_indices('/').any(|(i, _)| selected.contains(&p[..i]))
         }
     }
 }
@@ -735,7 +801,7 @@ fn total_selected_bytes(entries: &[EntryInfo], want: &dyn Fn(&str) -> bool) -> u
         .iter()
         .filter(|e| !e.is_dir && want(&e.path))
         .map(|e| e.size)
-        .sum()
+        .fold(0, u64::saturating_add)
 }
 
 pub fn extract_archive_session(
@@ -744,7 +810,12 @@ pub fn extract_archive_session(
     settings: &AppSettings,
     reporter: Arc<ProgressReporter>,
 ) -> AppResult<ExtractResult> {
+    reporter.check_cancel()?;
+    if req.dest_dir.trim().is_empty() {
+        return Err(ApiError::new("INVALID_REQUEST", "请指定解压目录"));
+    }
     let session = store.get(&req.session_id)?;
+    session.validate_selection(&req.selected_paths, &req.inner_prefix)?;
     let pwd = req
         .password
         .as_deref()
@@ -773,7 +844,11 @@ pub fn extract_archive_session(
     );
 
     // Disk space safety check
-    let est_total = total_selected_bytes(&session.entries, &selected_want_fn(&req.selected_paths, &req.inner_prefix));
+    let want = selected_want_fn(&req.selected_paths, &req.inner_prefix);
+    if mode == "overwrite" {
+        session.check_extraction_targets(&eff_dest, &want, &reporter)?;
+    }
+    let est_total = total_selected_bytes(&session.entries, &want);
     if est_total > 0 {
         if let Some(free) = crate::win32::disk_free_space(&eff_dest) {
             if free < est_total {
@@ -790,13 +865,14 @@ pub fn extract_archive_session(
     }
 
     std::fs::create_dir_all(extended_path(&eff_dest))?;
-    let want = selected_want_fn(&req.selected_paths, &req.inner_prefix);
     reporter.set_total(est_total);
     reporter.set_processed(0);
     reporter.written_files.store(0, Ordering::Relaxed);
+    reporter.written_bytes.store(0, Ordering::Relaxed);
+    reporter.skipped_files.store(0, Ordering::Relaxed);
     reporter.emit(true);
 
-    let enc = settings.zip_encoding.as_str();
+    let enc = session.encoding.as_str();
     let exec_res: AppResult<()> = (|| {
         match (&session.kind, &session.extra) {
             (FormatKind::Zip, SessionExtra::Zip { raw_meta }) => {
@@ -840,7 +916,13 @@ pub fn extract_archive_session(
                 if *codec == CodecKind::None {
                     for it in items {
                         reporter.check_cancel()?;
-                        if it.is_dir || it.is_link || !want(&it.path) {
+                        if it.is_link || !want(&it.path) {
+                            continue;
+                        }
+                        if it.is_dir {
+                            if let Some(rel) = sanitize_relative_path(&it.path) {
+                                std::fs::create_dir_all(extended_path(&eff_dest.join(rel)))?;
+                            }
                             continue;
                         }
                         let f = File::open(&session.open_path)?;
@@ -905,23 +987,22 @@ pub fn extract_archive_session(
                     Ok(())
                 })?;
             }
-            (FormatKind::Single(codec), SessionExtra::Single { estimated_size, mtime, .. }) => {
+            (FormatKind::Single(codec), SessionExtra::Single { mtime, .. }) => {
                 // Find virtual entry path
                 if let Some(ve) = session.entries.first() {
                     if want(&ve.path) {
                         let mut dec = open_decoder_for_path(&session.open_path, *codec)?;
-                        let expected = estimated_size.or(Some(0));
+                        // Standalone stream sizes (e.g. gzip ISIZE) are estimates only.
                         let _ = write_stream_entry(
                             &mut dec,
                             &ve.path,
                             false,
-                            estimated_size.as_ref().copied(),
+                            None,
                             *mtime,
                             &eff_dest,
                             &mode,
                             &reporter,
                         )?;
-                        let _ = expected;
                     }
                 }
             }
@@ -1031,7 +1112,7 @@ pub fn extract_archive_session(
             Ok(ExtractResult {
                 dest_dir: eff_dest.to_string_lossy().to_string(),
                 written_files: reporter.written_files.load(Ordering::Relaxed) as usize,
-                written_bytes: reporter.processed(),
+                written_bytes: reporter.written_bytes.load(Ordering::Relaxed),
                 skipped_files: reporter.skipped_files.load(Ordering::Relaxed) as usize,
             })
         }
@@ -1046,7 +1127,7 @@ pub fn test_archive_session(
     store: &SessionStore,
     session_id: &str,
     password: Option<&str>,
-    settings: &AppSettings,
+    _settings: &AppSettings,
     reporter: Arc<ProgressReporter>,
 ) -> AppResult<usize> {
     let session = store.get(session_id)?;
@@ -1058,7 +1139,7 @@ pub fn test_archive_session(
     reporter.set_processed(0);
     reporter.emit(true);
 
-    let enc = settings.zip_encoding.as_str();
+    let enc = session.encoding.as_str();
     let res: AppResult<usize> = (|| {
         match (&session.kind, &session.extra) {
             (FormatKind::Zip, SessionExtra::Zip { raw_meta }) => {
@@ -1092,7 +1173,7 @@ pub fn test_archive_session(
                         reporter.check_cancel()?;
                         let f = File::open(&session.open_path)?;
                         let mut sub = crate::util::SubReader::new(f, it.data_offset, it.size);
-                        crate::util::test_copy_with_progress(&mut sub, &reporter)?;
+                        crate::util::copy_with_progress(&mut sub, &mut std::io::sink(), Some(it.size), &reporter)?;
                         tested += 1;
                     }
                     Ok(tested)
@@ -1102,7 +1183,7 @@ pub fn test_archive_session(
                     let rep_c = reporter.clone();
                     scan_tar_stream(reader, enc, |it, r| {
                         if !it.is_dir && !it.is_link {
-                            crate::util::test_copy_with_progress(r, &rep_c)?;
+                            crate::util::copy_with_progress(r, &mut std::io::sink(), Some(it.size), &rep_c)?;
                             tested += 1;
                         }
                         Ok(())
@@ -1116,7 +1197,7 @@ pub fn test_archive_session(
                 let rep_c = reporter.clone();
                 scan_cpio_stream(reader, |it, r| {
                     if !it.is_dir && !it.is_link {
-                        crate::util::test_copy_with_progress(r, &rep_c)?;
+                        crate::util::copy_with_progress(r, &mut std::io::sink(), Some(it.size), &rep_c)?;
                         tested += 1;
                     }
                     Ok(())
@@ -1369,7 +1450,7 @@ pub fn preview_entry(
     session_id: &str,
     entry_path: &str,
     password: Option<&str>,
-    encoding: &str,
+    _encoding: &str,
 ) -> AppResult<PreviewResult> {
     let session = store.get(session_id)?;
     let entry = session
@@ -1405,7 +1486,7 @@ pub fn preview_entry(
     } else {
         2 * 1024 * 1024
     };
-    let bytes = read_entry_bytes(&session, entry_path, password, limit + 1, encoding)?;
+    let bytes = read_entry_bytes(&session, entry_path, password, limit + 1, &session.encoding)?;
     let truncated = bytes.len() as u64 > limit;
     let slice = if truncated { &bytes[..limit as usize] } else { &bytes[..] };
 
@@ -1481,38 +1562,159 @@ pub fn extract_entry_to_cache(
     let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rep = Arc::new(ProgressReporter::for_test("internal-cache", "extract", 0, token));
     let res = extract_archive_session(store, &fake_req, settings, rep)?;
-    if res.written_files == 0 && !res.dest_dir.is_empty() {
-        // Check if output landed directly
-    }
-    // Locate extracted file: write_stream_entry placed it under eff_dest/<rel_path>
     let rel = sanitize_relative_path(entry_path)
         .ok_or_else(|| ApiError::invalid("不安全的目标路径"))?;
-    // compute_effective_dest may have appended stem — check both root candidates
-    let cand1 = PathBuf::from(&res.dest_dir).join(&rel);
-    if cand1.exists() {
-        return Ok(cand1.to_string_lossy().to_string());
+    let file = PathBuf::from(&res.dest_dir).join(rel);
+    if res.written_files == 0 || !file.is_file() {
+        return Err(ApiError::new("EXTRACT_ERROR", "未能定位解压出的临时文件"));
     }
-    // Search up to 4 levels for file name match inside cache root
-    let target_name = rel.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
-        if depth == 0 {
-            return None;
+    Ok(file.to_string_lossy().to_string())
+}
+
+// Resolve existing paths before publishing, including differently cased names
+// and paths reached through a directory junction on Windows.
+fn check_output_paths(outputs: &[PathBuf], bundle: &crate::util::SourceBundle) -> AppResult<()> {
+    let mut existing = std::collections::HashSet::new();
+    for path in outputs {
+        if path.try_exists()? {
+            if !path.is_file() {
+                return Err(ApiError::new("INVALID_REQUEST", format!("目标不是文件：{}", path.display())));
+            }
+            existing.insert(path.canonicalize()?);
         }
-        for e in std::fs::read_dir(dir).ok()?.filter_map(|x| x.ok()) {
-            let p = e.path();
-            if p.is_dir() {
-                if let Some(f) = find_file(&p, name, depth - 1) {
-                    return Some(f);
-                }
-            } else if p.file_name().map(|n| n.to_string_lossy() == name).unwrap_or(false) {
-                return Some(p);
+    }
+    if !existing.is_empty() {
+        for (src, ..) in &bundle.files {
+            if existing.contains(&src.canonicalize()?) {
+                return Err(ApiError::new("OUTPUT_IS_SOURCE", "输出文件也是压缩来源，请更换保存路径"));
             }
         }
-        None
     }
-    find_file(&cache_root, &target_name, 4)
-        .map(|p| p.to_string_lossy().to_string())
-        .ok_or_else(|| ApiError::new("EXTRACT_ERROR", "未能定位解压出的临时文件"))
+    Ok(())
+}
+
+fn validate_compression(req: &CompressRequest) -> AppResult<()> {
+    let fmt = req.format.as_str();
+    let volumes = matches!(fmt, "7z" | "rar" | "rar4");
+    if req.sources.is_empty() || req.dest_path.trim().is_empty() || Path::new(&req.dest_path).file_name().is_none() {
+        return Err(ApiError::new("INVALID_REQUEST", "请选择压缩来源并指定输出文件名"));
+    }
+    if req.volume_size_mb > 1_048_576 || (req.volume_size_mb > 0 && !volumes) {
+        return Err(ApiError::new("INVALID_REQUEST", "分卷大小超出范围或所选格式不支持分卷"));
+    }
+    if !req.password.is_empty() && fmt != "zip" && !volumes {
+        return Err(ApiError::new("INVALID_REQUEST", "所选格式不支持密码保护"));
+    }
+    if req.encrypt_headers && (!volumes || req.password.is_empty()) {
+        return Err(ApiError::new("INVALID_REQUEST", "文件头加密需要使用 7z 或 RAR 并设置密码"));
+    }
+    if single_codec_for_id(fmt).is_some() &&
+        (req.sources.len() != 1 || !Path::new(&req.sources[0]).is_file()) {
+        return Err(ApiError::new("INVALID_REQUEST", "单文件压缩格式只支持一个普通文件，文件夹请使用 ZIP、7Z、RAR 或 TAR"));
+    }
+    Ok(())
+}
+
+fn output_parent(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+fn existing_output(path: &Path) -> AppResult<ExistingOutput> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(ApiError::new("INVALID_REQUEST", format!("目标不是文件：{}", path.display())));
+    }
+    Ok(ExistingOutput {
+        path: path.to_string_lossy().into_owned(),
+        size: meta.len().to_string(),
+        modified: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().to_string()),
+    })
+}
+
+/// Only consider physical output names. A split archive does not replace the
+/// unsplit .7z or .rar next to its volumes.
+pub fn compression_conflicts(req: &CompressRequest) -> AppResult<Vec<ExistingOutput>> {
+    validate_compression(req)?;
+    let target = Path::new(&req.dest_path);
+    if req.volume_size_mb == 0 {
+        return if target.try_exists()? { Ok(vec![existing_output(target)?]) } else { Ok(Vec::new()) };
+    }
+    let parent = output_parent(target);
+    if !parent.try_exists()? { return Ok(Vec::new()); }
+    let seven = req.format == "7z";
+    let (prefix, suffix) = if seven {
+        (format!("{}.", target.file_name().unwrap().to_string_lossy()), "")
+    } else {
+        (format!("{}.part", crate::formats::archive_stem(target)), ".rar")
+    };
+    let prefix = prefix.to_lowercase();
+    let mut existing = Vec::new();
+    for item in std::fs::read_dir(parent)? {
+        let name = item?.file_name();
+        let lower = name.to_string_lossy().to_lowercase();
+        let Some(digits) = lower.strip_prefix(&prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
+        if !digits.bytes().all(|c| c.is_ascii_digit()) { continue; }
+        let Ok(index) = digits.parse::<usize>() else { continue };
+        if index == 0 || (seven && digits != format!("{index:03}")) { continue; }
+        existing.push(existing_output(&target.with_file_name(name))?);
+    }
+    existing.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(existing)
+}
+
+fn confirmed_outputs(req: &CompressRequest) -> AppResult<Vec<ExistingOutput>> {
+    let existing = compression_conflicts(req)?;
+    if existing != req.confirmed_outputs {
+        return Err(ApiError::new("OUTPUT_CHANGED", "输出文件已存在或已变更，请重新确认保存位置"));
+    }
+    Ok(existing)
+}
+
+/// Move old volumes aside first. Never delete a recovery directory containing
+/// an original that could not be restored (e.g. a concurrent file lock).
+fn publish_volumes(staged: &[PathBuf], outputs: &[PathBuf], existing: &[ExistingOutput],
+                   reporter: &ProgressReporter) -> AppResult<()> {
+    use crate::util::move_no_replace;
+    let names = outputs.iter().filter_map(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_lowercase()).collect::<std::collections::HashSet<_>>();
+    if existing.iter().any(|old| !names.contains(&Path::new(&old.path).file_name().unwrap().to_string_lossy().to_lowercase())) {
+        return Err(ApiError::new("STALE_VOLUMES", "已有分卷与新分卷数量或命名不符，请更换压缩包名称，以免混用新旧分卷"));
+    }
+    let recovery = tempfile::Builder::new().prefix(".pakpak-restore-").tempdir_in(output_parent(&outputs[0]))?;
+    let mut saved = Vec::new();
+    let mut published = 0usize;
+    let transaction = (|| -> AppResult<()> {
+        for old in existing {
+            reporter.check_cancel()?;
+            let path = Path::new(&old.path);
+            let backup = recovery.path().join(path.file_name().unwrap());
+            move_no_replace(path, &backup)?;
+            saved.push((backup, path));
+        }
+        for (from, to) in staged.iter().zip(outputs) {
+            reporter.check_cancel()?;
+            move_no_replace(from, to)?;
+            published += 1;
+        }
+        Ok(())
+    })();
+    if let Err(error) = transaction {
+        let mut failed = false;
+        for (from, to) in staged.iter().zip(outputs).take(published).rev() {
+            failed |= move_no_replace(to, from).is_err();
+        }
+        for (backup, original) in saved.iter().rev() {
+            failed |= move_no_replace(backup, original).is_err();
+        }
+        if failed {
+            return Err(ApiError::new("ROLLBACK_FAILED", format!(
+                "{}。部分分卷未能恢复，请检查输出目录和备份目录 {}", error.message, recovery.keep().display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Unified creation dispatcher for all supported output formats.
@@ -1520,19 +1722,22 @@ pub fn compress_files(
     req: &CompressRequest,
     reporter: Arc<ProgressReporter>,
 ) -> AppResult<CompressResult> {
-    if req.sources.is_empty() {
-        return Err(ApiError::invalid("请先选择要压缩的文件或文件夹"));
+    reporter.check_cancel()?;
+    validate_compression(req)?;
+    let bundle = collect_sources_cancellable(&req.sources, Some(&reporter))?;
+    let target = PathBuf::from(&req.dest_path);
+    let name = target.file_name().ok_or_else(|| ApiError::invalid("请指定输出文件名"))?;
+    let parent = output_parent(&target);
+    let split = req.volume_size_mb > 0;
+    if !split {
+        check_output_paths(std::slice::from_ref(&target), &bundle)?;
     }
-    if req.dest_path.trim().is_empty() {
-        return Err(ApiError::invalid("请指定输出压缩包路径"));
-    }
-    let bundle = collect_sources(&req.sources)?;
-    let dest = PathBuf::from(&req.dest_path);
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(extended_path(parent))?;
-        }
-    }
+    confirmed_outputs(req)?;
+    std::fs::create_dir_all(extended_path(parent))?;
+    // Keep all codecs on the destination volume. Errors and cancellation
+    // discard only this operation's private files, never the previous output.
+    let staging = tempfile::Builder::new().prefix(".pakpak-").tempdir_in(parent)?;
+    let dest = staging.path().join(name);
 
     reporter.set_total(bundle.total_bytes.max(1));
     reporter.set_processed(0);
@@ -1642,6 +1847,39 @@ pub fn compress_files(
         }
     })();
 
+    let run_res = run_res.and_then(|(n, bytes, staged)| {
+        // Some codecs read from paths directly. Check the original scan
+        // before publishing so an interrupted or resized source is not accepted.
+        for (path, _, size, mtime) in &bundle.files {
+            reporter.check_cancel()?;
+            let meta = std::fs::metadata(path)?;
+            let modified = meta.modified().map(crate::util::system_time_to_ts).unwrap_or(0);
+            if meta.len() != *size || modified != *mtime {
+                return Err(ApiError::new("SOURCE_CHANGED",
+                    format!("压缩时源文件已改变，请重试：{}", path.display())));
+            }
+        }
+        let outputs = staged.iter().map(|p| {
+            p.file_name().map(|name| target.with_file_name(name))
+                .ok_or_else(|| ApiError::invalid("压缩输出路径无效"))
+        }).collect::<AppResult<Vec<_>>>()?;
+        if outputs.is_empty() {
+            return Err(ApiError::new("COMPRESS_ERROR", "压缩未生成输出文件"));
+        }
+        if split {
+            check_output_paths(&outputs, &bundle)?;
+        }
+        let existing = confirmed_outputs(req)?;
+        reporter.check_cancel()?;
+        if split {
+            publish_volumes(&staged, &outputs, &existing, &reporter)?;
+        } else if existing.is_empty() {
+            crate::util::move_no_replace(&staged[0], &outputs[0])?;
+        } else {
+            std::fs::rename(extended_path(&staged[0]), extended_path(&outputs[0]))?;
+        }
+        Ok((n, bytes, outputs))
+    });
     match run_res {
         Ok((written_files, written_bytes, outputs)) => {
             let out_strs: Vec<String> = outputs
@@ -1660,6 +1898,29 @@ pub fn compress_files(
             reporter.finish(false, e.message.clone(), "");
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn failed_publication_restores_previously_replaced_volumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = [tmp.path().join("set.001"), tmp.path().join("set.002")];
+        let new = [tmp.path().join("new.001"), tmp.path().join("new.002")];
+        std::fs::write(&old[0], b"first").unwrap();
+        std::fs::write(&old[1], b"second").unwrap();
+        let existing = [existing_output(&old[0]).unwrap(), existing_output(&old[1]).unwrap()];
+        std::fs::write(&new[0], b"new").unwrap();
+        // The second temporary file disappeared after the compressor returned.
+        let reporter = ProgressReporter::for_test("rollback", "compress", 0, Arc::default());
+        assert!(publish_volumes(&new, &old, &existing, &reporter).is_err());
+        assert_eq!(std::fs::read(&old[0]).unwrap(), b"first");
+        assert_eq!(std::fs::read(&old[1]).unwrap(), b"second");
+        assert_eq!(std::fs::read(&new[0]).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 3);
     }
 }
 
@@ -1741,23 +2002,12 @@ pub fn extract_for_drag_with_reporter(
     staging_dir: &Path,
     rep: std::sync::Arc<ProgressReporter>,
 ) -> AppResult<Vec<PathBuf>> {
-    let mut uniq: Vec<String> = Vec::new();
-    for p in selected_paths {
-        let clean = p.replace('\\', "/").trim_matches('/').to_string();
-        if clean.is_empty() {
-            continue;
-        }
-        if !uniq.iter().any(|u| u == &clean) {
-            uniq.push(clean);
-        }
-    }
-    let uniq_snapshot = uniq.clone();
-    uniq.retain(|p| !uniq_snapshot.iter().any(|other| other != p && p.starts_with(&format!("{other}/"))));
-    if uniq.is_empty() {
-        return Err(ApiError::new("INVALID_REQUEST", "没有可拖出的项目"));
-    }
-
+    let uniq = crate::dragout::drag_selection(selected_paths)?;
+    rep.check_cancel()?;
     std::fs::create_dir_all(staging_dir)?;
+    if std::fs::read_dir(staging_dir)?.next().transpose()?.is_some() {
+        return Err(ApiError::new("DRAG_STAGING_BUSY", "拖出暂存目录已有文件，请重试"));
+    }
     let settings = AppSettings {
         folder_mode: "direct".into(),
         overwrite_mode: "overwrite".into(),
@@ -1775,10 +2025,9 @@ pub fn extract_for_drag_with_reporter(
         task_id,
         open_after: false,
     };
-    if let Err(e) = extract_archive_session(store, &req, &settings, rep) {
-        let _ = std::fs::remove_dir_all(staging_dir);
-        return Err(e);
-    }
+    // The drag command owns a TempDir and drops it on every error. Never
+    // recursively delete a caller-supplied path inside the extraction engine.
+    extract_archive_session(store, &req, &settings, rep)?;
 
     let mut items: Vec<PathBuf> = Vec::new();
     for p in &uniq {
@@ -1789,15 +2038,9 @@ pub fn extract_for_drag_with_reporter(
             }
         }
     }
-    if items.is_empty() {
-        if let Ok(rd) = std::fs::read_dir(staging_dir) {
-            for e in rd.flatten() {
-                items.push(e.path());
-            }
-        }
+    if items.len() != uniq.len() {
+        return Err(ApiError::new("EXTRACT_ERROR", "部分选中的拖出项目未能解压"));
     }
-    let items_snapshot = items.clone();
-    items.retain(|p| !items_snapshot.iter().any(|other| other != p && p.starts_with(other)));
     items.sort();
     Ok(items)
 }

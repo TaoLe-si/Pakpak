@@ -176,7 +176,7 @@ impl Write for StageWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.reporter.cancel.load(Ordering::Relaxed) {
             self.token.cancel();
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return Err(io::Error::other(ApiError::cancelled()));
         }
         let n = self.file.as_mut().unwrap().write(buf)?;
         self.reporter.add_processed(n as u64);
@@ -195,6 +195,7 @@ impl Write for StageWriter {
 
 struct DrainWriter {
     reporter: Arc<ProgressReporter>,
+    count_progress: bool,
     token: ReadCancellation,
 }
 
@@ -202,10 +203,12 @@ impl Write for DrainWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.reporter.cancel.load(Ordering::Relaxed) {
             self.token.cancel();
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            return Err(io::Error::other(ApiError::cancelled()));
         }
-        self.reporter.add_processed(buf.len() as u64);
-        self.reporter.emit(false);
+        if self.count_progress {
+            self.reporter.add_processed(buf.len() as u64);
+            self.reporter.emit(false);
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -238,6 +241,8 @@ pub fn process_rar_stream(
     reporter: Arc<ProgressReporter>,
 ) -> AppResult<(usize, u64)> {
     let pending: PendingList = Arc::new(Mutex::new(Vec::new()));
+    let tested = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tested_c = tested.clone();
     let err_store: ErrStore = Arc::new(Mutex::new(None));
 
     let pending_c = pending.clone();
@@ -256,55 +261,42 @@ pub fn process_rar_stream(
         let norm = normalize_archive_path(&decode_with_encoding(&meta.name, &enc_owned, meta.name_is_unicode));
         let mtime = meta.modified.map(|t| t.unix_seconds()).unwrap_or(0);
 
-        if meta.is_directory {
-            if let Some(dest) = &dest_owned {
-                if want(&norm) {
-                    if let Some(rel) = sanitize_relative_path(&norm) {
-                        let _ = std::fs::create_dir_all(crate::util::extended_path(&dest.join(rel)));
-                    }
-                }
-            }
-            return Ok(Box::new(DrainWriter {
+        let selected = want(&norm);
+        let drain = || -> rars::Result<Box<dyn Write>> {
+            Ok(Box::new(DrainWriter {
                 reporter: rep_c.clone(),
                 token: tok_c.clone(),
-            }));
-        }
-
+                count_progress: selected,
+            }))
+        };
         let Some(dest) = &dest_owned else {
-            return Ok(Box::new(DrainWriter {
-                reporter: rep_c.clone(),
-                token: tok_c.clone(),
-            }));
+            if !meta.is_directory && selected {
+                tested_c.fetch_add(1, Ordering::Relaxed);
+                rep_c.set_current(&norm);
+            }
+            return drain();
         };
-
-        if !want(&norm) {
-            return Ok(Box::new(DrainWriter {
-                reporter: rep_c.clone(),
-                token: tok_c.clone(),
-            }));
+        if !selected {
+            return drain();
         }
-
-        let target = sanitize_relative_path(&norm).map(|rel| dest.join(rel));
-        let Some(target) = target else {
-            return Ok(Box::new(DrainWriter {
-                reporter: rep_c.clone(),
-                token: tok_c.clone(),
-            }));
-        };
-        let Some(final_target) = apply_overwrite_policy(&target, &mode_owned) else {
+        let Some(rel) = sanitize_relative_path(&norm) else { return drain() };
+        let target = dest.join(rel);
+        if meta.is_directory {
+            std::fs::create_dir_all(crate::util::extended_path(&target))
+                .map_err(|e| record_err(&err_c, e.into()))?;
+            return drain();
+        }
+        if apply_overwrite_policy(&target, &mode_owned).is_none() {
             rep_c.skipped_files.fetch_add(1, Ordering::Relaxed);
-            return Ok(Box::new(DrainWriter {
-                reporter: rep_c.clone(),
-                token: tok_c.clone(),
-            }));
-        };
+            return drain();
+        }
 
         rep_c.set_current(&norm);
         rep_c.emit(true);
-        match create_staging_file(&final_target) {
+        match create_staging_file(&target) {
             Ok((file, tmp_path)) => {
                 if let Ok(mut list) = pending_c.lock() {
-                    list.push((tmp_path, final_target, mtime));
+                    list.push((tmp_path, target, mtime));
                 }
                 Ok(Box::new(StageWriter {
                     file: Some(file),
@@ -335,19 +327,33 @@ pub fn process_rar_stream(
         return Err(ApiError::from(e));
     }
 
-    // All members decoded & verified: publish staged files
-    let list = pending.lock().map(|g| g.clone()).unwrap_or_default();
-    let mut published = 0usize;
-    for (tmp, target, mtime) in &list {
-        if let Err(e) = finalize_staging(tmp, target) {
-            cleanup_pending(&pending);
-            return Err(ApiError::from(e));
-        }
-        set_file_mtime(target, *mtime);
-        published += 1;
+    if dest_root.is_none() {
+        return Ok((tested.load(Ordering::Relaxed), reporter.processed()));
     }
-    reporter.written_files.store(published as u64, Ordering::Relaxed);
-    Ok((published, reporter.processed()))
+
+    // All members decoded & verified. Recheck conflicts as earlier members
+    // may have claimed the same destination during this publication pass.
+    let list = pending.lock().map(|g| g.clone()).unwrap_or_default();
+    let result = (|| {
+        let mut published = 0usize;
+        for (tmp, target, mtime) in &list {
+            reporter.check_cancel()?;
+            let size = std::fs::metadata(tmp)?.len();
+            if let Some(path) = finalize_staging(tmp, target, overwrite_mode)? {
+                set_file_mtime(&path, *mtime);
+                reporter.written_bytes.fetch_add(size, Ordering::Relaxed);
+                reporter.written_files.fetch_add(1, Ordering::Relaxed);
+                published += 1;
+            } else {
+                reporter.skipped_files.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok((published, reporter.processed()))
+    })();
+    if result.is_err() {
+        cleanup_pending(&pending);
+    }
+    result
 }
 
 fn cleanup_pending(pending: &PendingList) {

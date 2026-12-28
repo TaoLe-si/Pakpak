@@ -4,7 +4,7 @@ use crate::errors::{ApiError, AppResult};
 use crate::formats::{normalize_entries_with_dirs, write_stream_entry};
 use crate::types::EntryInfo;
 use crate::util::{
-    format_timestamp, normalize_archive_path, test_copy_with_progress, ConcatReader, ProgressReader,
+    format_timestamp, normalize_archive_path, copy_with_progress, ConcatReader, ProgressReader,
     ProgressReporter, ReadSeek, SubReader,
 };
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
@@ -176,7 +176,7 @@ pub fn test_7z(
         if !entry.is_directory && entry.has_stream {
             reporter.set_current(&entry.name);
             reporter.emit(false);
-            match test_copy_with_progress(r, &reporter) {
+            match copy_with_progress(r, &mut std::io::sink(), Some(entry.size), reporter) {
                 Ok(_) => {
                     count += 1;
                     Ok(EntryDecision::Continue)
@@ -248,20 +248,15 @@ pub fn write_7z_from_sources(
     volume_size_mb: u64,
     reporter: Arc<ProgressReporter>,
 ) -> AppResult<Vec<PathBuf>> {
-    let actual_target = if volume_size_mb > 0 {
-        std::env::temp_dir().join(format!(
-            "pakpak-7z-{}.tmp",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ))
-    } else {
-        dest.to_path_buf()
-    };
-    if let Some(parent) = actual_target.parent() {
+    if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let temp = if volume_size_mb > 0 {
+        Some(tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?.into_temp_path())
+    } else {
+        None
+    };
+    let actual_target = temp.as_deref().unwrap_or(dest);
 
     let file = File::create(&actual_target)?;
     let mut writer = ArchiveWriter::new(file).map_err(ApiError::from)?;
@@ -361,9 +356,6 @@ pub fn write_7z_from_sources(
             }
             parts.push(part_path);
             idx += 1;
-            if parts.len() >= 10_000 {
-                break;
-            }
             // Peek whether more bytes exist
             let mut probe = [0u8; 1];
             let pos = f.stream_position()?;
@@ -371,6 +363,9 @@ pub fn write_7z_from_sources(
             f.seek(io::SeekFrom::Start(pos))?;
             if !more {
                 break;
+            }
+            if parts.len() >= 10_000 {
+                return Err(ApiError::new("ENCODE_ERROR", "7z 分卷数超过 10000，请增大分卷大小"));
             }
         }
         Ok(())

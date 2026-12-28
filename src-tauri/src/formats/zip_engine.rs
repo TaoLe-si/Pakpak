@@ -6,7 +6,7 @@ use crate::formats::{normalize_entries_with_dirs, write_stream_entry};
 use crate::types::EntryInfo;
 use crate::util::{
     decode_with_encoding, dos_datetime_to_ts, format_timestamp, normalize_archive_path,
-    test_copy_with_progress, ProgressReporter,
+    copy_with_progress, ProgressReporter,
 };
 use std::collections::HashSet;
 use std::fs::File;
@@ -124,6 +124,12 @@ pub fn extract_zip_matching<R: Read + Seek>(
     overwrite_mode: &str,
     reporter: &ProgressReporter,
 ) -> AppResult<usize> {
+    // A mixed ZIP may put plain files first. Ask for a password before
+    // publishing those files, so retrying with "rename" cannot duplicate them.
+    reporter.check_cancel()?;
+    if let Some(first) = raw_meta.iter().find(|m| m.encrypted && !m.is_dir && want(&m.norm_path)) {
+        drop(open_entry_for_read(archive, first, password)?);
+    }
     let base_files = reporter
         .written_files
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -193,12 +199,7 @@ pub fn test_zip<R: Read + Seek>(
         reporter.set_current(&meta.norm_path);
         reporter.emit(true);
         let mut f = open_entry_for_read(archive, meta, password)?;
-        let n = test_copy_with_progress(&mut f, reporter)
-            .map_err(|e| ApiError::new("IO_ERROR", format!("解压读取失败 (CRC/密码错误可能): {e}")))?;
-        if meta.encrypted && password.is_none() {
-            return Err(ApiError::password_required());
-        }
-        let _ = n;
+        copy_with_progress(&mut f, &mut std::io::sink(), Some(meta.size), reporter).map_err(ApiError::io_err)?;
         tested += 1;
     }
     Ok(tested)
@@ -285,44 +286,52 @@ pub fn update_zip_atomic(
     password: &str,
     reporter: &ProgressReporter,
 ) -> AppResult<usize> {
-    let parent = existing_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(
-        ".pakpak-zip-update-{}.tmp",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
+    update_zip_with_encoding(existing_path, new_files, new_dirs, paths_to_delete, level, password, "auto", reporter)
+}
 
-    let result: AppResult<usize> = (|| {
+pub fn update_zip_with_encoding(
+    existing_path: &Path,
+    new_files: &[(PathBuf, String, u64, i64)],
+    new_dirs: &[(String, i64)],
+    paths_to_delete: &[String],
+    level: i32,
+    password: &str,
+    encoding: &str,
+    reporter: &ProgressReporter,
+) -> AppResult<usize> {
+    let parent = existing_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let written = {
         let src_file = File::open(existing_path)?;
         let mut src_zip = ZipArchive::new(src_file)?;
-        let out_file = File::create(&tmp)?;
-        let mut dst = ZipWriter::new(out_file);
+        let mut dst = ZipWriter::new(tmp.as_file_mut());
+        dst.set_raw_comment(src_zip.comment().into())?;
 
-        let existing_raw = collect_raw_meta(&mut src_zip, "auto")?;
+        let existing_raw = collect_raw_meta(&mut src_zip, encoding)?;
         let mut replaced: std::collections::HashSet<String> = HashSet::new();
         for (_, arc_name, _, _) in new_files {
-            replaced.insert(normalize_archive_path(arc_name).to_ascii_lowercase());
+            replaced.insert(normalize_archive_path(arc_name));
         }
 
-        let mut total = 0u64;
+        let total = existing_raw.iter().map(|m| m.size).chain(new_files.iter().map(|f| f.2))
+            .fold(0u64, u64::saturating_add);
+        reporter.set_total(total);
+        reporter.emit(true);
+        let mut written = 0;
         // Raw-copy surviving original entries
         for meta in &existing_raw {
             reporter.check_cancel()?;
-            let lower = meta.norm_path.to_ascii_lowercase();
-            if replaced.contains(&lower) || replaced.contains(&format!("{}/", lower)) {
-                continue;
+            // ZIP entries are case-sensitive, even on a Windows host.
+            let removed = replaced.contains(&meta.norm_path) ||
+                (!paths_to_delete.is_empty() && crate::formats::entry_selected(&meta.norm_path, paths_to_delete));
+            if !removed {
+                reporter.set_current(&meta.norm_path);
+                let f_raw = src_zip.by_index_raw(meta.idx)?;
+                dst.raw_copy_file(f_raw)?;
+                written += usize::from(!meta.is_dir);
             }
-            if paths_to_delete.iter().any(|del| {
-                let d = del.to_ascii_lowercase();
-                lower == d || lower.starts_with(&format!("{d}/"))
-            }) {
-                continue;
-            }
-            let f_raw = src_zip.by_index_raw(meta.idx)?;
-            dst.raw_copy_file(f_raw)?;
-            total += meta.size;
+            reporter.add_processed(meta.size);
+            reporter.emit(false);
         }
 
         // Write new/updated entries
@@ -354,35 +363,12 @@ pub fn update_zip_atomic(
             dst.start_file(&clean, opts)?;
             let mut f = BufReader::new(File::open(disk)?);
             crate::util::copy_with_progress(&mut f, &mut dst, Some(*size), reporter)?;
-            total += *size;
+            written += 1;
         }
         dst.finish()?;
-        reporter.set_total(total.max(1));
-        Ok(0)
-    })();
-
-    match result {
-        Ok(n) => {
-            let ep = crate::util::extended_path(existing_path);
-            // Backup-free atomic replace via rename
-            let backup = existing_path.with_extension("pakpak.bak");
-            let _ = std::fs::remove_file(&backup);
-            std::fs::rename(&ep, crate::util::extended_path(&backup))?;
-            match std::fs::rename(crate::util::extended_path(&tmp), &ep) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(backup);
-                    Ok(n)
-                }
-                Err(e) => {
-                    let _ = std::fs::rename(backup, &ep);
-                    let _ = std::fs::remove_file(&tmp);
-                    Err(ApiError::from(e))
-                }
-            }
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+        written
+    };
+    reporter.check_cancel()?;
+    tmp.persist(existing_path).map_err(|e| ApiError::from(e.error))?;
+    Ok(written)
 }
